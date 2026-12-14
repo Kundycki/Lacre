@@ -1,0 +1,23 @@
+# Backend C++ y compilación
+backend/build/
+backend/cmake-build-*/
+backend/vault_storage/
+*.o
+*.out
+*.enc
+
+# Frontend React / Vite
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Editor y sistema operativo
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
