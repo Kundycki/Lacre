@@ -2,7 +2,10 @@
 #include "mailer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <crow.h>
 #include <crow/middlewares/cors.h>
 #include <cstdlib>
@@ -10,12 +13,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <openssl/rand.h>
 #include <optional>
 #include <pqxx/pqxx>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -133,6 +138,87 @@ static void append_audit_event(
     );
 }
 
+static bool dispatch_single_deadline_alert(
+    const std::string& conn_str,
+    const boveda::mailer::SmtpConfig& smtp_cfg,
+    const std::string& tenant_id,
+    const std::string& actor_id,
+    const std::string& deadline_id,
+    const std::string& dl_title,
+    const std::string& due_at,
+    const std::string& case_title,
+    const std::string& raw_recipient
+) {
+    pqxx::connection conn(conn_str);
+    pqxx::work tx(conn);
+    tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
+
+    // Bloquea la fila y garantiza idempotencia si dos hilos o el botón manual compiten
+    auto locked = tx.exec_params(
+        "SELECT 1 FROM deadlines "
+        "WHERE id = $1::uuid AND status = 'pending' AND notified_at IS NULL "
+        "FOR UPDATE SKIP LOCKED",
+        deadline_id
+    );
+    if (locked.empty()) {
+        tx.commit();
+        return false;
+    }
+
+    const std::string recipient = raw_recipient.empty() ? "admin@boveda.local" : raw_recipient;
+    const std::string subject = "[ALERTA PLAZO] " + dl_title + " - " + case_title;
+    const std::string mail_body =
+        "Recordatorio de vencimiento procesal:\r\n\r\n"
+        "Expediente: " + case_title + "\r\n"
+        "Plazo: " + dl_title + "\r\n"
+        "Vence: " + due_at + "\r\n"
+        "ID: " + deadline_id + "\r\n";
+
+    boveda::mailer::send_mail(smtp_cfg, recipient, subject, mail_body);
+
+    tx.exec_params("UPDATE deadlines SET notified_at = now() WHERE id = $1::uuid", deadline_id);
+    append_audit_event(tx, tenant_id, actor_id, "deadline.alert_sent", "deadline", deadline_id);
+    tx.commit();
+    return true;
+}
+
+static long long run_alert_worker_cycle(
+    const std::string& conn_str,
+    const boveda::mailer::SmtpConfig& smtp_cfg,
+    int window_hours
+) {
+    pqxx::connection conn(conn_str);
+    pqxx::work tx(conn);
+    auto rows = tx.exec_params(
+        "SELECT deadline_id::text, tenant_id::text, title, due_at::text, case_title, recipient_email "
+        "FROM fetch_due_deadlines_for_worker($1::int)",
+        window_hours
+    );
+    
+    tx.commit();
+
+    long long sent = 0;
+    for (const auto& r : rows) {
+        const std::string deadline_id = r[0].as<std::string>();
+        const std::string tenant_id = r[1].as<std::string>();
+        const std::string dl_title = r[2].as<std::string>();
+        const std::string due_at = r[3].as<std::string>();
+        const std::string case_title = r[4].as<std::string>();
+        const std::string recipient = r[5].as<std::string>();
+
+        try {
+            if (dispatch_single_deadline_alert(
+                    conn_str, smtp_cfg, tenant_id, "", deadline_id, dl_title, due_at, case_title, recipient)) {
+                ++sent;
+            }
+        } catch (const std::exception& ex) {
+            std::cerr << "[WORKER][ERROR] Fallo enviando alerta para plazo " << deadline_id
+                      << ": " << ex.what() << "\n";
+        }
+    }
+    return sent;
+}
+
 int main() {
     const std::string conn_str = get_env_or(
         "DATABASE_URL",
@@ -165,6 +251,36 @@ int main() {
     smtp_cfg.host = get_env_or("SMTP_HOST", "127.0.0.1");
     smtp_cfg.port = std::stoi(get_env_or("SMTP_PORT", "1025"));
     smtp_cfg.from = get_env_or("SMTP_FROM", "alertas@boveda.local");
+
+    const int worker_interval_sec = std::max(5, std::stoi(get_env_or("ALERT_WORKER_INTERVAL_SEC", "60")));
+    const int worker_window_hours = std::max(1, std::stoi(get_env_or("ALERT_WINDOW_HOURS", "48")));
+
+    std::atomic<bool> stop_worker{false};
+    std::mutex worker_mtx;
+    std::condition_variable worker_cv;
+
+    std::thread alert_worker([&]() {
+        std::cout << "[WORKER] Vigilante de plazos iniciado (cada " << worker_interval_sec
+                  << "s, ventana " << worker_window_hours << "h)\n";
+        while (!stop_worker.load()) {
+            try {
+                const long long sent = run_alert_worker_cycle(conn_str, smtp_cfg, worker_window_hours);
+                if (sent > 0) {
+                    std::cout << "[WORKER] Despachadas " << sent << " alerta(s) automaticas.\n";
+                }
+            } catch (const std::exception& ex) {
+                std::cerr << "[WORKER][ERROR] Ciclo fallido: " << ex.what() << "\n";
+            }
+
+            std::unique_lock<std::mutex> lock(worker_mtx);
+            worker_cv.wait_for(
+                lock,
+                std::chrono::seconds(worker_interval_sec),
+                [&]() { return stop_worker.load(); }
+            );
+        }
+        std::cout << "[WORKER] Vigilante de plazos detenido limpiamente.\n";
+    });
 
     crow::App<crow::CORSHandler> app;
     auto& cors = app.get_middleware<crow::CORSHandler>();
@@ -1037,33 +1153,23 @@ int main() {
                     "ORDER BY d.due_at ASC",
                     hours
                 );
+                tx.commit();
 
                 long long sent_count = 0;
                 for (const auto& r : rows) {
-                    const std::string deadline_id = r[0].as<std::string>();
-                    const std::string dl_title = r[1].as<std::string>();
-                    const std::string due_at = r[2].as<std::string>();
-                    const std::string case_title = r[3].as<std::string>();
-                    const std::string recipient = r[4].as<std::string>().empty()
-                        ? "admin@boveda.local"
-                        : r[4].as<std::string>();
-
-                    const std::string subject = "[ALERTA PLAZO] " + dl_title + " - " + case_title;
-                    const std::string mail_body =
-                        "Recordatorio de vencimiento procesal:\r\n\r\n"
-                        "Expediente: " + case_title + "\r\n"
-                        "Plazo: " + dl_title + "\r\n"
-                        "Vence: " + due_at + "\r\n"
-                        "ID: " + deadline_id + "\r\n";
-
-                    boveda::mailer::send_mail(smtp_cfg, recipient, subject, mail_body);
-
-                    tx.exec_params("UPDATE deadlines SET notified_at = now() WHERE id = $1::uuid", deadline_id);
-                    append_audit_event(tx, claims->tenant_id, claims->user_id, "deadline.alert_sent", "deadline", deadline_id);
-                    ++sent_count;
+                    if (dispatch_single_deadline_alert(
+                            conn_str,
+                            smtp_cfg,
+                            claims->tenant_id,
+                            claims->user_id,
+                            r[0].as<std::string>(),
+                            r[1].as<std::string>(),
+                            r[2].as<std::string>(),
+                            r[3].as<std::string>(),
+                            r[4].as<std::string>())) {
+                        ++sent_count;
+                    }
                 }
-
-                tx.commit();
 
                 crow::json::wvalue res;
                 res["window_hours"] = hours;
@@ -1079,5 +1185,11 @@ int main() {
 
     std::cout << "Servidor escuchando en http://127.0.0.1:8080\n";
     app.port(8080).multithreaded().run();
+
+    stop_worker.store(true);
+    worker_cv.notify_all();
+    if (alert_worker.joinable()) {
+        alert_worker.join();
+    }
     return 0;
 }
