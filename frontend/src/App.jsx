@@ -22,6 +22,85 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function getInitials(fullName, email) {
+  const cleanName = (fullName || "").trim();
+  if (cleanName) {
+    const parts = cleanName.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+    }
+    return cleanName.slice(0, 2).toUpperCase();
+  }
+  const cleanEmail = (email || "").trim();
+  if (cleanEmail) {
+    return cleanEmail.slice(0, 2).toUpperCase();
+  }
+  return "LA";
+}
+
+function compressImageToDataUrl(file, targetSize = 256) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("No se pudo leer el archivo de imagen."));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("El archivo seleccionado no es una imagen válida."));
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = targetSize;
+        canvas.height = targetSize;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("No se pudo procesar la imagen en el navegador."));
+          return;
+        }
+        // Recorte cuadrado centrado
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+        resolve(dataUrl);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function UserAvatar({ name, email, avatarData, size = "md", dark = false }) {
+  const sizeClass =
+    size === "lg"
+      ? "h-16 w-16 text-lg"
+      : size === "sm"
+      ? "h-9 w-9 text-xs"
+      : "h-10 w-10 text-sm";
+
+  if (avatarData) {
+    return (
+      <img
+        src={avatarData}
+        alt={name || email || "Avatar"}
+        className={`${sizeClass} shrink-0 rounded-full object-cover border ${
+          dark ? "border-[#C2A66B]/40" : "border-[#D8D4C8]"
+        }`}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`${sizeClass} shrink-0 rounded-full flex items-center justify-center font-semibold tracking-wide border ${
+        dark
+          ? "bg-[#3E5236]/45 text-[#E9E3D0] border-[#C2A66B]/35"
+          : "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+      }`}
+    >
+      {getInitials(name, email)}
+    </div>
+  );
+}
+
 function accessBadge(level) {
   switch (level) {
     case "owner":
@@ -76,8 +155,11 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
 
-  // Mi cuenta
+  // Mi cuenta y perfil (008)
   const [accountInfo, setAccountInfo] = useState(null);
+  const [profileName, setProfileName] = useState("");
+  const [profileAvatar, setProfileAvatar] = useState("");
+  const [profileSaving, setProfileSaving] = useState(false);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmNewPw, setConfirmNewPw] = useState("");
@@ -137,6 +219,8 @@ export default function App() {
     setRole("");
     setUserEmail("");
     setAccountInfo(null);
+    setProfileName("");
+    setProfileAvatar("");
     setTeamMembers([]);
     setCases([]);
     setSelectedCase(null);
@@ -170,6 +254,8 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "No se pudo cargar la cuenta");
       setAccountInfo(data);
+      setProfileName(data.full_name || "");
+      setProfileAvatar(data.avatar_data || "");
       if (data.email) {
         setUserEmail(data.email);
         localStorage.setItem("lacre_email", data.email);
@@ -376,7 +462,57 @@ export default function App() {
     }
   };
 
-  // --- Handlers de cuenta ---
+  // --- Handlers de cuenta y perfil ---
+  const handleAvatarSelect = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    clearFeedback();
+    if (!file.type.startsWith("image/")) {
+      setErrorMsg("Seleccioná una imagen en formato JPG, PNG o WebP.");
+      return;
+    }
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 256);
+      setProfileAvatar(dataUrl);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    clearFeedback();
+    setProfileSaving(true);
+    try {
+      const res = await authFetch("/account/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: profileName.trim(),
+          avatar_data: profileAvatar,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo actualizar el perfil");
+
+      setAccountInfo((prev) =>
+        prev
+          ? { ...prev, full_name: data.full_name || "", avatar_data: data.avatar_data || "" }
+          : prev
+      );
+      setProfileName(data.full_name || "");
+      setProfileAvatar(data.avatar_data || "");
+      setSuccessMsg("Perfil actualizado correctamente y registrado en auditoría.");
+      await Promise.all([loadTeamMembers(), loadCases()]);
+      if (selectedCase?.id) await loadDocuments(selectedCase.id);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
   const handleChangePassword = async (e) => {
     e.preventDefault();
     clearFeedback();
@@ -915,6 +1051,7 @@ export default function App() {
   const writableCases = cases.filter((c) => c.access_level !== "viewer");
   const canUploadSelected =
     selectedCase && selectedCase.access_level !== "viewer" && selectedCase.access_level !== "none";
+  const displayName = accountInfo?.full_name || userEmail || "Sesión activa";
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-[#F7F6F2] text-[#1C1E1C]">
@@ -930,13 +1067,27 @@ export default function App() {
             </h1>
           </div>
 
-          <div className="mt-5 mb-6 rounded-xl bg-white/[0.04] border border-white/10 p-3.5">
-            <p className="text-sm font-medium text-[#F7F6F2] truncate" title={userEmail}>
-              {userEmail || "Sesión activa"}
-            </p>
-            <span className="mt-1.5 inline-block rounded-md border border-[#C2A66B]/35 bg-[#C2A66B]/10 px-2.5 py-0.5 text-xs font-medium text-[#D8BF87]">
-              {role === "admin" ? "Administrador del estudio" : "Abogado"}
-            </span>
+          <div className="mt-5 mb-6 rounded-xl bg-white/[0.04] border border-white/10 p-3.5 flex items-center gap-3">
+            <UserAvatar
+              name={accountInfo?.full_name}
+              email={userEmail}
+              avatarData={accountInfo?.avatar_data}
+              size="md"
+              dark
+            />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium text-[#F7F6F2] truncate" title={displayName}>
+                {displayName}
+              </p>
+              {accountInfo?.full_name && (
+                <p className="text-xs text-[#A5AEA5] truncate" title={userEmail}>
+                  {userEmail}
+                </p>
+              )}
+              <span className="mt-1.5 inline-block rounded-md border border-[#C2A66B]/35 bg-[#C2A66B]/10 px-2 py-0.5 text-[11px] font-medium text-[#D8BF87]">
+                {role === "admin" ? "Administrador del estudio" : "Abogado"}
+              </span>
+            </div>
           </div>
 
           <nav className="space-y-1.5">
@@ -1100,7 +1251,7 @@ export default function App() {
                               </span>
                             )}
                             {c.access_level !== "owner" && (
-                              <span>Titular: {c.owner_email}</span>
+                              <span>Titular: {c.owner_name || c.owner_email}</span>
                             )}
                           </div>
                         </button>
@@ -1139,7 +1290,12 @@ export default function App() {
                             {selectedCase.title}
                           </h3>
                           <p className="text-sm text-[#565C55] mt-0.5">
-                            Propietario: <strong className="font-medium">{selectedCase.owner_email}</strong>
+                            Propietario:{" "}
+                            <strong className="font-medium">
+                              {selectedCase.owner_name
+                                ? `${selectedCase.owner_name} (${selectedCase.owner_email})`
+                                : selectedCase.owner_email}
+                            </strong>
                           </p>
                         </div>
 
@@ -1184,7 +1340,8 @@ export default function App() {
                                   </p>
                                   <p className="text-sm text-[#565C55] mt-0.5">
                                     {formatBytes(doc.size_bytes)} · {formatDateTime(doc.created_at)}
-                                    {doc.uploaded_by_email && ` · Subido por ${doc.uploaded_by_email}`}
+                                    {(doc.uploaded_by_name || doc.uploaded_by_email) &&
+                                      ` · Subido por ${doc.uploaded_by_name || doc.uploaded_by_email}`}
                                   </p>
                                   <p className="font-code text-xs text-[#6B716A] mt-1 truncate">
                                     SHA-256: {doc.sha256}
@@ -1254,7 +1411,8 @@ export default function App() {
                           <option value="">Seleccionar persona...</option>
                           {otherMembers.map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.email} ({m.role === "admin" ? "Administrador" : "Abogado"})
+                              {m.full_name ? `${m.full_name} (${m.email})` : m.email} —{" "}
+                              {m.role === "admin" ? "Administrador" : "Abogado"}
                             </option>
                           ))}
                         </select>
@@ -1538,19 +1696,28 @@ export default function App() {
                     key={m.id}
                     className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
                   >
-                    <div>
-                      <p className="text-base font-medium text-[#1C1E1C]">
-                        {m.email}
-                        {m.is_self && (
-                          <span className="ml-2 text-xs font-semibold text-[#3E5236]">(Vos)</span>
-                        )}
-                      </p>
-                      <p className="text-sm text-[#565C55] mt-0.5">
-                        Alta: <span className="font-code">{formatDateTime(m.created_at)}</span>
-                      </p>
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <UserAvatar
+                        name={m.full_name}
+                        email={m.email}
+                        avatarData={m.avatar_data}
+                        size="md"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-base font-medium text-[#1C1E1C] truncate">
+                          {m.full_name || m.email}
+                          {m.is_self && (
+                            <span className="ml-2 text-xs font-semibold text-[#3E5236]">(Vos)</span>
+                          )}
+                        </p>
+                        <p className="text-sm text-[#565C55] mt-0.5 truncate">
+                          {m.full_name ? `${m.email} · ` : ""}
+                          Alta: <span className="font-code">{formatDateTime(m.created_at)}</span>
+                        </p>
+                      </div>
                     </div>
                     <span
-                      className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 ${
+                      className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 self-start sm:self-center ${
                         m.role === "admin"
                           ? "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]"
                           : "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
@@ -1668,7 +1835,7 @@ export default function App() {
                 Mi cuenta
               </h2>
               <p className="mt-1.5 text-[15px] text-[#565C55]">
-                Información de tu perfil institucional y gestión de credenciales.
+                Información de tu perfil institucional, identidad opcional y gestión de credenciales.
               </p>
             </div>
 
@@ -1704,59 +1871,128 @@ export default function App() {
               </dl>
             </section>
 
-            <form
-              onSubmit={handleChangePassword}
-              className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-4 max-w-xl"
-            >
-              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
-                Cambiar contraseña
-              </h3>
-              <div>
-                <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
-                  Contraseña actual
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={currentPw}
-                  onChange={(e) => setCurrentPw(e.target.value)}
-                  className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
-                  Nueva contraseña (mínimo 10 caracteres)
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={10}
-                  value={newPw}
-                  onChange={(e) => setNewPw(e.target.value)}
-                  className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
-                  Confirmar nueva contraseña
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={10}
-                  value={confirmNewPw}
-                  onChange={(e) => setConfirmNewPw(e.target.value)}
-                  className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={pwSaving}
-                className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Identidad opcional (Nombre + Foto) */}
+              <form
+                onSubmit={handleSaveProfile}
+                className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-5"
               >
-                {pwSaving ? "Actualizando..." : "Actualizar contraseña"}
-              </button>
-            </form>
+                <div>
+                  <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                    Nombre y foto de perfil (opcional)
+                  </h3>
+                  <p className="text-sm text-[#565C55] mt-1">
+                    Si no cargás foto, se muestran tus iniciales automáticamente.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-4">
+                  <UserAvatar
+                    name={profileName}
+                    email={accountInfo?.email || userEmail}
+                    avatarData={profileAvatar}
+                    size="lg"
+                  />
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <label className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium transition-colors cursor-pointer">
+                      {profileAvatar ? "Cambiar foto" : "Subir foto"}
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        className="hidden"
+                        onChange={handleAvatarSelect}
+                      />
+                    </label>
+                    {profileAvatar && (
+                      <button
+                        type="button"
+                        onClick={() => setProfileAvatar("")}
+                        className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                      >
+                        Quitar foto
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Nombre y apellido (visible para tu estudio)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    placeholder="Ej. Dr. Martín Gómez"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={profileSaving}
+                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                >
+                  {profileSaving ? "Guardando perfil..." : "Guardar perfil"}
+                </button>
+              </form>
+
+              {/* Cambiar contraseña */}
+              <form
+                onSubmit={handleChangePassword}
+                className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-4"
+              >
+                <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                  Cambiar contraseña
+                </h3>
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Contraseña actual
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPw}
+                    onChange={(e) => setCurrentPw(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Nueva contraseña (mínimo 10 caracteres)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Confirmar nueva contraseña
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    value={confirmNewPw}
+                    onChange={(e) => setConfirmNewPw(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={pwSaving}
+                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                >
+                  {pwSaving ? "Actualizando..." : "Actualizar contraseña"}
+                </button>
+              </form>
+            </div>
           </div>
         )}
 

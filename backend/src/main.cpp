@@ -524,7 +524,8 @@ int main() {
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto rows = tx.exec_params(
-                    "SELECT u.id::text, u.email, u.role, u.created_at::text, t.name "
+                    "SELECT u.id::text, u.email, u.role, u.created_at::text, t.name, "
+                    "       COALESCE(u.full_name, ''), COALESCE(u.avatar_data, '') "
                     "FROM users u "
                     "JOIN tenants t ON t.id = u.tenant_id "
                     "WHERE u.id = $1::uuid",
@@ -544,6 +545,90 @@ int main() {
                 res["created_at"] = r[3].as<std::string>();
                 res["tenant_id"] = claims->tenant_id;
                 res["tenant_name"] = r[4].as<std::string>();
+                res["full_name"] = r[5].as<std::string>();
+                res["avatar_data"] = r[6].as<std::string>();
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+    CROW_ROUTE(app, "/account/profile").methods(crow::HTTPMethod::PATCH)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            auto body = crow::json::load(req.body);
+            if (!body) {
+                return crow::response(400, R"({"error":"JSON invalido"})");
+            }
+
+            const bool has_name = body.has("full_name");
+            const bool has_avatar = body.has("avatar_data");
+            if (!has_name && !has_avatar) {
+                return crow::response(400, R"({"error":"Envia al menos full_name o avatar_data"})");
+            }
+
+            std::string full_name;
+            if (has_name) {
+                full_name = trim_copy(std::string(body["full_name"].s()));
+                if (full_name.size() > 120) {
+                    return crow::response(400, R"({"error":"El nombre no puede superar los 120 caracteres"})");
+                }
+            }
+
+            std::string avatar_data;
+            if (has_avatar) {
+                avatar_data = trim_copy(std::string(body["avatar_data"].s()));
+                if (!avatar_data.empty()) {
+                    if (avatar_data.size() > 250000) {
+                        return crow::response(400, R"({"error":"La imagen excede el limite permitido"})");
+                    }
+                    const bool valid_mime =
+                        avatar_data.rfind("data:image/jpeg;base64,", 0) == 0 ||
+                        avatar_data.rfind("data:image/png;base64,", 0) == 0 ||
+                        avatar_data.rfind("data:image/webp;base64,", 0) == 0;
+                    if (!valid_mime) {
+                        return crow::response(400, R"({"error":"Formato de imagen invalido: usa JPG, PNG o WebP"})");
+                    }
+                }
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                if (has_name) {
+                    tx.exec_params(
+                        "UPDATE users SET full_name = NULLIF($1, '') WHERE id = $2::uuid",
+                        full_name, claims->user_id
+                    );
+                }
+                if (has_avatar) {
+                    tx.exec_params(
+                        "UPDATE users SET avatar_data = NULLIF($1, '') WHERE id = $2::uuid",
+                        avatar_data, claims->user_id
+                    );
+                }
+
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "user.profile_updated", "user", claims->user_id);
+
+                auto updated = tx.exec_params1(
+                    "SELECT COALESCE(full_name, ''), COALESCE(avatar_data, '') "
+                    "FROM users WHERE id = $1::uuid",
+                    claims->user_id
+                );
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["status"] = "ok";
+                res["full_name"] = updated[0].as<std::string>();
+                res["avatar_data"] = updated[1].as<std::string>();
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
                 crow::json::wvalue err;
@@ -622,7 +707,8 @@ int main() {
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto rows = tx.exec(
-                    "SELECT id::text, email, role, created_at::text "
+                    "SELECT id::text, email, role, created_at::text, "
+                    "       COALESCE(full_name, ''), COALESCE(avatar_data, '') "
                     "FROM users "
                     "ORDER BY (role = 'admin') DESC, email ASC"
                 );
@@ -636,6 +722,8 @@ int main() {
                     item["email"] = r[1].as<std::string>();
                     item["role"] = r[2].as<std::string>();
                     item["created_at"] = r[3].as<std::string>();
+                    item["full_name"] = r[4].as<std::string>();
+                    item["avatar_data"] = r[5].as<std::string>();
                     item["is_self"] = (r[0].as<std::string>() == claims->user_id);
                     items.push_back(std::move(item));
                 }
@@ -806,7 +894,7 @@ int main() {
             auto rows = tx.exec_params(
                 "SELECT c.id::text, c.title, COALESCE(c.reference_code, ''), c.created_at::text, "
                 "       c.status, COALESCE(c.closed_at::text, ''), c.owner_id::text, u.email, "
-                "       resolve_case_access(c.id, $1::uuid) AS access_level "
+                "       resolve_case_access(c.id, $1::uuid) AS access_level, COALESCE(u.full_name, '') "
                 "FROM cases c "
                 "JOIN users u ON u.id = c.owner_id "
                 "WHERE resolve_case_access(c.id, $1::uuid) <> 'none' "
@@ -828,6 +916,7 @@ int main() {
                 item["owner_id"] = r[6].as<std::string>();
                 item["owner_email"] = r[7].as<std::string>();
                 item["access_level"] = r[8].as<std::string>();
+                item["owner_name"] = r[9].as<std::string>();
                 items.push_back(std::move(item));
             }
 
@@ -1361,7 +1450,7 @@ int main() {
 
                 auto rows = tx.exec_params(
                     "SELECT d.id::text, d.filename, d.mime_type, d.size_bytes, d.sha256_plaintext, "
-                    "       d.created_at::text, COALESCE(d.uploaded_by::text, ''), COALESCE(u.email, '') "
+                    "       d.created_at::text, COALESCE(d.uploaded_by::text, ''), COALESCE(u.email, ''), COALESCE(u.full_name, '') "
                     "FROM documents d "
                     "LEFT JOIN users u ON u.id = d.uploaded_by "
                     "WHERE d.case_id = $1::uuid "
@@ -1387,6 +1476,7 @@ int main() {
                     item["uploaded_by"] = uploaded_by;
                     item["uploaded_by_email"] = r[7].as<std::string>();
                     item["can_edit"] = can_edit;
+                    item["uploaded_by_name"] = r[8].as<std::string>();
                     items.push_back(std::move(item));
                 }
 
