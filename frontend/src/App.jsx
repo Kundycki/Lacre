@@ -22,6 +22,36 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function accessBadge(level) {
+  switch (level) {
+    case "owner":
+      return {
+        label: "Propietario",
+        cls: "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]",
+      };
+    case "emergency_owner":
+      return {
+        label: "Propietario de emergencia",
+        cls: "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]",
+      };
+    case "editor":
+      return {
+        label: "Editor",
+        cls: "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]",
+      };
+    case "viewer":
+      return {
+        label: "Observador",
+        cls: "bg-[#F2F1EC] text-[#4E544D] border-[#D8D4C8]",
+      };
+    default:
+      return {
+        label: "Sin acceso",
+        cls: "bg-[#F2F1EC] text-[#6B716A] border-[#DCD8CC]",
+      };
+  }
+}
+
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem("lacre_token") || "");
   const [role, setRole] = useState(() => localStorage.getItem("lacre_role") || "");
@@ -46,13 +76,42 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
 
-  // Expedientes y documentos
+  // Mi cuenta
+  const [accountInfo, setAccountInfo] = useState(null);
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmNewPw, setConfirmNewPw] = useState("");
+  const [pwSaving, setPwSaving] = useState(false);
+
+  // Equipo e invitaciones
+  const [teamMembers, setTeamMembers] = useState([]);
+  const [invitations, setInvitations] = useState([]);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState("lawyer");
+  const [inviting, setInviting] = useState(false);
+
+  // Expedientes, documentos y permisos
   const [cases, setCases] = useState([]);
   const [selectedCase, setSelectedCase] = useState(null);
   const [documents, setDocuments] = useState([]);
+  const [casePermissions, setCasePermissions] = useState([]);
   const [newCaseTitle, setNewCaseTitle] = useState("");
   const [newCaseRef, setNewCaseRef] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [replacingDocId, setReplacingDocId] = useState("");
+
+  // Formulario de permiso sobre expediente
+  const [permGranteeId, setPermGranteeId] = useState("");
+  const [permLevel, setPermLevel] = useState("viewer");
+  const [permGrantType, setPermGrantType] = useState("temporary");
+  const [permHours, setPermHours] = useState(24);
+  const [permSaving, setPermSaving] = useState(false);
+
+  // Modo Emergencia (Break-Glass, solo admin)
+  const [adminDirectory, setAdminDirectory] = useState([]);
+  const [emergencyCaseId, setEmergencyCaseId] = useState("");
+  const [emergencyReason, setEmergencyReason] = useState("");
+  const [emergencyLoading, setEmergencyLoading] = useState(false);
 
   // Plazos procesales
   const [deadlines, setDeadlines] = useState([]);
@@ -64,12 +123,6 @@ export default function App() {
   // Auditoría SHA-256
   const [auditResult, setAuditResult] = useState(null);
   const [auditLoading, setAuditLoading] = useState(false);
-
-  // Equipo e invitaciones
-  const [invitations, setInvitations] = useState([]);
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState("lawyer");
-  const [inviting, setInviting] = useState(false);
 
   const clearFeedback = () => {
     setErrorMsg("");
@@ -83,9 +136,13 @@ export default function App() {
     setToken("");
     setRole("");
     setUserEmail("");
+    setAccountInfo(null);
+    setTeamMembers([]);
     setCases([]);
     setSelectedCase(null);
     setDocuments([]);
+    setCasePermissions([]);
+    setAdminDirectory([]);
     setDeadlines([]);
     setAuditResult(null);
     setInvitations([]);
@@ -107,6 +164,32 @@ export default function App() {
   );
 
   // --- Cargas de datos ---
+  const loadAccount = useCallback(async () => {
+    try {
+      const res = await authFetch("/account/me");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo cargar la cuenta");
+      setAccountInfo(data);
+      if (data.email) {
+        setUserEmail(data.email);
+        localStorage.setItem("lacre_email", data.email);
+      }
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  }, [authFetch]);
+
+  const loadTeamMembers = useCallback(async () => {
+    try {
+      const res = await authFetch("/team/members");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo cargar el equipo");
+      setTeamMembers(data.members || []);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  }, [authFetch]);
+
   const loadCases = useCallback(async () => {
     try {
       const res = await authFetch("/cases");
@@ -119,7 +202,8 @@ export default function App() {
         if (prev) return list.find((c) => c.id === prev.id) || list[0] || null;
         return null;
       });
-      setDlCaseId((prev) => prev || (list[0]?.id ?? ""));
+      const writable = list.filter((c) => c.access_level !== "viewer");
+      setDlCaseId((prev) => (writable.some((c) => c.id === prev) ? prev : writable[0]?.id ?? ""));
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
@@ -136,6 +220,24 @@ export default function App() {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "No se pudieron cargar los documentos");
         setDocuments(data.documents || []);
+      } catch (err) {
+        if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+      }
+    },
+    [authFetch]
+  );
+
+  const loadCasePermissions = useCallback(
+    async (caseObj) => {
+      if (!caseObj || caseObj.access_level !== "owner") {
+        setCasePermissions([]);
+        return;
+      }
+      try {
+        const res = await authFetch(`/cases/${caseObj.id}/permissions`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "No se pudieron cargar los permisos");
+        setCasePermissions(data.permissions || []);
       } catch (err) {
         if (err.message !== "Sesión expirada") setErrorMsg(err.message);
       }
@@ -166,20 +268,48 @@ export default function App() {
     }
   }, [authFetch, role]);
 
+  const loadAdminDirectory = useCallback(async () => {
+    if (role !== "admin") return;
+    try {
+      const res = await authFetch("/admin/cases/directory");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo cargar el directorio de emergencia");
+      setAdminDirectory(data.cases || []);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  }, [authFetch, role]);
+
   useEffect(() => {
     if (!token) return;
+    loadAccount();
+    loadTeamMembers();
     loadCases();
     loadDeadlines();
-    if (role === "admin") loadInvitations();
-  }, [token, role, loadCases, loadDeadlines, loadInvitations]);
+    if (role === "admin") {
+      loadInvitations();
+      loadAdminDirectory();
+    }
+  }, [
+    token,
+    role,
+    loadAccount,
+    loadTeamMembers,
+    loadCases,
+    loadDeadlines,
+    loadInvitations,
+    loadAdminDirectory,
+  ]);
 
   useEffect(() => {
     if (token && selectedCase?.id) {
       loadDocuments(selectedCase.id);
+      loadCasePermissions(selectedCase);
     } else {
       setDocuments([]);
+      setCasePermissions([]);
     }
-  }, [token, selectedCase, loadDocuments]);
+  }, [token, selectedCase, loadDocuments, loadCasePermissions]);
 
   // --- Handlers de autenticación ---
   const handleLogin = async (e) => {
@@ -246,7 +376,40 @@ export default function App() {
     }
   };
 
-  // --- Handlers del dashboard ---
+  // --- Handlers de cuenta ---
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    clearFeedback();
+    if (newPw.length < 10) {
+      setErrorMsg("La nueva contraseña debe tener al menos 10 caracteres.");
+      return;
+    }
+    if (newPw !== confirmNewPw) {
+      setErrorMsg("La confirmación de la nueva contraseña no coincide.");
+      return;
+    }
+
+    setPwSaving(true);
+    try {
+      const res = await authFetch("/account/password", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_password: currentPw, new_password: newPw }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo actualizar la contraseña");
+      setCurrentPw("");
+      setNewPw("");
+      setConfirmNewPw("");
+      setSuccessMsg("Contraseña actualizada y registrada en auditoría SHA-256.");
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setPwSaving(false);
+    }
+  };
+
+  // --- Handlers de expedientes, permisos y documentos ---
   const handleCreateCase = async (e) => {
     e.preventDefault();
     clearFeedback();
@@ -264,8 +427,81 @@ export default function App() {
       if (!res.ok) throw new Error(data.error || "Error al crear expediente");
       setNewCaseTitle("");
       setNewCaseRef("");
-      setSuccessMsg(`Expediente "${data.title}" creado y registrado en auditoría.`);
+      setSuccessMsg(`Expediente "${data.title}" creado bajo tu titularidad exclusiva.`);
       await loadCases();
+      if (role === "admin") await loadAdminDirectory();
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  };
+
+  const handleCloseCase = async (caseObj) => {
+    if (
+      !window.confirm(
+        `¿Cerrar el expediente "${caseObj.title}"? Todos los permisos "hasta el cierre" caducarán automáticamente.`
+      )
+    ) {
+      return;
+    }
+    clearFeedback();
+    try {
+      const res = await authFetch(`/cases/${caseObj.id}/close`, { method: "PATCH" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo cerrar el expediente");
+      setSuccessMsg(`Expediente "${caseObj.title}" cerrado.`);
+      await loadCases();
+      if (role === "admin") await loadAdminDirectory();
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  };
+
+  const handleGrantPermission = async (e) => {
+    e.preventDefault();
+    if (!selectedCase || !permGranteeId) return;
+    clearFeedback();
+    setPermSaving(true);
+    try {
+      const payload = {
+        grantee_id: permGranteeId,
+        access_level: permLevel,
+        grant_type: permGrantType,
+      };
+      if (permGrantType === "temporary") {
+        payload.hours = Number(permHours) || 24;
+      }
+
+      const res = await authFetch(`/cases/${selectedCase.id}/permissions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo otorgar el permiso");
+
+      setPermGranteeId("");
+      setSuccessMsg(
+        `Permiso de ${permLevel === "editor" ? "Editor" : "Observador"} otorgado a ${data.grantee_email}.`
+      );
+      await loadCasePermissions(selectedCase);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setPermSaving(false);
+    }
+  };
+
+  const handleRevokePermission = async (permId) => {
+    if (!selectedCase) return;
+    clearFeedback();
+    try {
+      const res = await authFetch(`/cases/${selectedCase.id}/permissions/${permId}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo revocar el permiso");
+      setSuccessMsg("Permiso revocado inmediatamente.");
+      await loadCasePermissions(selectedCase);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
@@ -297,6 +533,48 @@ export default function App() {
     }
   };
 
+  const handleReplaceDocument = async (doc, e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    clearFeedback();
+    setReplacingDocId(doc.id);
+    try {
+      const res = await authFetch(`/documents/${doc.id}`, {
+        method: "PUT",
+        headers: {
+          "X-Filename": file.name,
+          "Content-Type": file.type || "application/octet-stream",
+        },
+        body: file,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo reemplazar el documento");
+      setSuccessMsg(`Documento actualizado a "${data.filename}" y registrado en auditoría.`);
+      await loadDocuments(selectedCase.id);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setReplacingDocId("");
+    }
+  };
+
+  const handleDeleteDocument = async (doc) => {
+    if (!window.confirm(`¿Eliminar "${doc.filename}" de la bóveda? Quedará constancia en auditoría.`)) {
+      return;
+    }
+    clearFeedback();
+    try {
+      const res = await authFetch(`/documents/${doc.id}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo eliminar el documento");
+      setSuccessMsg(`"${doc.filename}" eliminado y sellado en auditoría.`);
+      await loadDocuments(selectedCase.id);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  };
+
   const handleDownloadDocument = async (doc) => {
     clearFeedback();
     try {
@@ -319,6 +597,56 @@ export default function App() {
     }
   };
 
+  // --- Handlers de Break-Glass (Modo Emergencia) ---
+  const handleActivateEmergency = async (e) => {
+    e.preventDefault();
+    if (!emergencyCaseId) return;
+    clearFeedback();
+    if (emergencyReason.trim().length < 10) {
+      setErrorMsg("El motivo de emergencia debe tener al menos 10 caracteres.");
+      return;
+    }
+    setEmergencyLoading(true);
+    try {
+      const res = await authFetch(`/cases/${emergencyCaseId}/emergency-access`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: emergencyReason.trim(), hours: 24 }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo activar el Modo Emergencia");
+
+      setEmergencyCaseId("");
+      setEmergencyReason("");
+      setSuccessMsg(
+        `Modo Emergencia activado por 24 horas. Se notificó automáticamente por correo a ${data.notified_owner}.`
+      );
+      await loadAdminDirectory();
+      await loadCases();
+      await loadDeadlines();
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setEmergencyLoading(false);
+    }
+  };
+
+  const handleEndEmergency = async (caseId) => {
+    clearFeedback();
+    try {
+      const res = await authFetch(`/cases/${caseId}/emergency-access/end`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo finalizar el Modo Emergencia");
+      setSuccessMsg("Acceso de emergencia finalizado y registrado en auditoría.");
+      await loadAdminDirectory();
+      await loadCases();
+      await loadDeadlines();
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  };
+
+  // --- Handlers de plazos, auditoría e invitaciones ---
   const handleCreateDeadline = async (e) => {
     e.preventDefault();
     clearFeedback();
@@ -573,13 +901,20 @@ export default function App() {
   const navItems = [
     { id: "cases", label: "Expedientes y documentos" },
     { id: "deadlines", label: "Plazos procesales" },
+    { id: "team", label: role === "admin" ? "Equipo e invitaciones" : "Equipo del estudio" },
+    { id: "account", label: "Mi cuenta" },
     ...(role === "admin"
       ? [
+          { id: "emergency", label: "Modo Emergencia" },
           { id: "audit", label: "Auditoría SHA-256" },
-          { id: "team", label: "Equipo e invitaciones" },
         ]
       : []),
   ];
+
+  const otherMembers = teamMembers.filter((m) => !m.is_self);
+  const writableCases = cases.filter((c) => c.access_level !== "viewer");
+  const canUploadSelected =
+    selectedCase && selectedCase.access_level !== "viewer" && selectedCase.access_level !== "none";
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-[#F7F6F2] text-[#1C1E1C]">
@@ -671,7 +1006,7 @@ export default function App() {
                 Expedientes y documentos
               </h2>
               <p className="mt-1.5 text-[15px] text-[#565C55]">
-                Todos los archivos se cifran individualmente con AES-256-GCM antes de escribirse en disco.
+                Secreto profesional activo: solo ves expedientes de tu titularidad o donde recibiste permiso explícito.
               </p>
             </div>
 
@@ -720,20 +1055,21 @@ export default function App() {
               </div>
             </form>
 
-            {/* Listado + documentos */}
+            {/* Listado + detalle */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <section className="lg:col-span-5 rounded-2xl border border-[#E4E1D8] bg-white p-6">
                 <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
-                  Causas del estudio ({cases.length})
+                  Mis expedientes accesibles ({cases.length})
                 </h3>
                 {cases.length === 0 ? (
                   <p className="text-[15px] text-[#666C65]">
-                    Todavía no hay expedientes cargados.
+                    Todavía no tenés expedientes propios ni compartidos.
                   </p>
                 ) : (
                   <div className="space-y-3">
                     {cases.map((c) => {
                       const isSelected = selectedCase?.id === c.id;
+                      const badge = accessBadge(c.access_level);
                       return (
                         <button
                           key={c.id}
@@ -744,6 +1080,18 @@ export default function App() {
                               : "border-[#E4E1D8] bg-[#FCFBF9] hover:bg-[#F3F1EA]"
                           }`}
                         >
+                          <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                            <span
+                              className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${badge.cls}`}
+                            >
+                              {badge.label}
+                            </span>
+                            {c.status === "closed" && (
+                              <span className="inline-block rounded-md border border-[#D8D4C8] bg-[#ECEAE2] px-2 py-0.5 text-xs font-semibold text-[#4E544D]">
+                                Cerrado
+                              </span>
+                            )}
+                          </div>
                           <p className="text-base font-semibold text-[#1C1E1C]">{c.title}</p>
                           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-sm text-[#565C55]">
                             {c.reference_code && (
@@ -751,7 +1099,9 @@ export default function App() {
                                 {c.reference_code}
                               </span>
                             )}
-                            <span>Creado: {formatDateTime(c.created_at)}</span>
+                            {c.access_level !== "owner" && (
+                              <span>Titular: {c.owner_email}</span>
+                            )}
                           </div>
                         </button>
                       );
@@ -760,67 +1110,248 @@ export default function App() {
                 )}
               </section>
 
-              <section className="lg:col-span-7 rounded-2xl border border-[#E4E1D8] bg-white p-6">
-                {!selectedCase ? (
-                  <p className="text-[15px] text-[#666C65]">
-                    Seleccioná un expediente de la izquierda para ver o subir documentos.
-                  </p>
-                ) : (
-                  <>
-                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-5 border-b border-[#E4E1D8]">
-                      <div>
-                        <p className="text-xs uppercase tracking-[0.16em] text-[#666C65]">
-                          Expediente seleccionado
-                        </p>
-                        <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mt-0.5">
-                          {selectedCase.title}
-                        </h3>
+              <section className="lg:col-span-7 space-y-6">
+                {/* Documentos del expediente */}
+                <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+                  {!selectedCase ? (
+                    <p className="text-[15px] text-[#666C65]">
+                      Seleccioná un expediente de la izquierda para ver sus documentos y permisos.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 pb-5 border-b border-[#E4E1D8]">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`inline-block rounded-md border px-2.5 py-0.5 text-xs font-semibold ${
+                                accessBadge(selectedCase.access_level).cls
+                              }`}
+                            >
+                              {accessBadge(selectedCase.access_level).label}
+                            </span>
+                            {selectedCase.status === "closed" && (
+                              <span className="inline-block rounded-md border border-[#D8D4C8] bg-[#ECEAE2] px-2.5 py-0.5 text-xs font-semibold text-[#4E544D]">
+                                Causa cerrada
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mt-1.5">
+                            {selectedCase.title}
+                          </h3>
+                          <p className="text-sm text-[#565C55] mt-0.5">
+                            Propietario: <strong className="font-medium">{selectedCase.owner_email}</strong>
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {canUploadSelected && (
+                            <label className="inline-flex items-center justify-center rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer">
+                              {uploading ? "Cifrando..." : "Subir documento"}
+                              <input
+                                type="file"
+                                className="hidden"
+                                disabled={uploading}
+                                onChange={handleUploadDocument}
+                              />
+                            </label>
+                          )}
+                          {selectedCase.access_level === "owner" && selectedCase.status === "open" && (
+                            <button
+                              onClick={() => handleCloseCase(selectedCase)}
+                              className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                            >
+                              Cerrar causa
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      <label className="inline-flex items-center justify-center rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-5 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0">
-                        {uploading ? "Cifrando y subiendo..." : "Subir documento cifrado"}
-                        <input
-                          type="file"
-                          className="hidden"
-                          disabled={uploading}
-                          onChange={handleUploadDocument}
-                        />
-                      </label>
+                      <div className="mt-5 space-y-3">
+                        {documents.length === 0 ? (
+                          <p className="text-[15px] text-[#666C65]">
+                            Este expediente aún no tiene documentos en bóveda.
+                          </p>
+                        ) : (
+                          documents.map((doc) => (
+                            <div
+                              key={doc.id}
+                              className="flex flex-col gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="min-w-0">
+                                  <p className="text-base font-medium text-[#1C1E1C] truncate">
+                                    {doc.filename}
+                                  </p>
+                                  <p className="text-sm text-[#565C55] mt-0.5">
+                                    {formatBytes(doc.size_bytes)} · {formatDateTime(doc.created_at)}
+                                    {doc.uploaded_by_email && ` · Subido por ${doc.uploaded_by_email}`}
+                                  </p>
+                                  <p className="font-code text-xs text-[#6B716A] mt-1 truncate">
+                                    SHA-256: {doc.sha256}
+                                  </p>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    onClick={() => handleDownloadDocument(doc)}
+                                    className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer"
+                                  >
+                                    Descargar
+                                  </button>
+
+                                  {doc.can_edit && (
+                                    <>
+                                      <label className="rounded-xl border border-[#855D1B]/50 text-[#855D1B] hover:bg-[#FBF6EB] px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer">
+                                        {replacingDocId === doc.id ? "Guardando..." : "Reemplazar"}
+                                        <input
+                                          type="file"
+                                          className="hidden"
+                                          disabled={replacingDocId === doc.id}
+                                          onChange={(e) => handleReplaceDocument(doc, e)}
+                                        />
+                                      </label>
+                                      <button
+                                        onClick={() => handleDeleteDocument(doc)}
+                                        className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer"
+                                      >
+                                        Eliminar
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* Panel de permisos (exclusivo del Propietario) */}
+                {selectedCase && selectedCase.access_level === "owner" && (
+                  <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-5">
+                    <div>
+                      <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                        Permisos del expediente
+                      </h3>
+                      <p className="text-sm text-[#565C55] mt-1">
+                        Otorgá acceso explícito a otros integrantes del estudio. Los visitantes nunca pueden modificar ni borrar archivos ajenos.
+                      </p>
                     </div>
 
-                    <div className="mt-5 space-y-3">
-                      {documents.length === 0 ? (
-                        <p className="text-[15px] text-[#666C65]">
-                          Este expediente aún no tiene documentos en bóveda.
+                    <form onSubmit={handleGrantPermission} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div className="sm:col-span-2">
+                        <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                          Integrante del estudio
+                        </label>
+                        <select
+                          required
+                          value={permGranteeId}
+                          onChange={(e) => setPermGranteeId(e.target.value)}
+                          className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                        >
+                          <option value="">Seleccionar persona...</option>
+                          {otherMembers.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.email} ({m.role === "admin" ? "Administrador" : "Abogado"})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                          Nivel de acceso
+                        </label>
+                        <select
+                          value={permLevel}
+                          onChange={(e) => setPermLevel(e.target.value)}
+                          className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                        >
+                          <option value="viewer">Observador (solo lectura)</option>
+                          <option value="editor">Editor (sube y edita solo sus aportes)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                          Duración
+                        </label>
+                        <select
+                          value={permGrantType}
+                          onChange={(e) => setPermGrantType(e.target.value)}
+                          className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                        >
+                          <option value="temporary">Temporal (24 horas)</option>
+                          <option value="until_closed">Total hasta cerrar la causa</option>
+                        </select>
+                      </div>
+
+                      {permGrantType === "temporary" && (
+                        <div>
+                          <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                            Horas de vigencia
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={720}
+                            value={permHours}
+                            onChange={(e) => setPermHours(e.target.value)}
+                            className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                          />
+                        </div>
+                      )}
+
+                      <div className="sm:col-span-2">
+                        <button
+                          type="submit"
+                          disabled={permSaving || otherMembers.length === 0}
+                          className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-5 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                        >
+                          {permSaving ? "Otorgando permiso..." : "Otorgar permiso"}
+                        </button>
+                      </div>
+                    </form>
+
+                    {casePermissions.length > 0 && (
+                      <div className="pt-4 border-t border-[#E4E1D8] space-y-2.5">
+                        <p className="text-sm font-semibold text-[#3B403A]">
+                          Accesos registrados ({casePermissions.length})
                         </p>
-                      ) : (
-                        documents.map((doc) => (
+                        {casePermissions.map((p) => (
                           <div
-                            key={doc.id}
-                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                            key={p.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5"
                           >
-                            <div className="min-w-0">
-                              <p className="text-base font-medium text-[#1C1E1C] truncate">
-                                {doc.filename}
+                            <div>
+                              <p className="text-sm font-semibold text-[#1C1E1C]">
+                                {p.grantee_email} ·{" "}
+                                {p.access_level === "editor" ? "Editor" : "Observador"}
                               </p>
-                              <p className="text-sm text-[#565C55] mt-0.5">
-                                {formatBytes(doc.size_bytes)} · {formatDateTime(doc.created_at)}
-                              </p>
-                              <p className="font-code text-xs text-[#6B716A] mt-1 truncate">
-                                SHA-256: {doc.sha256}
+                              <p className="text-xs text-[#565C55] mt-0.5">
+                                {p.grant_type === "until_closed"
+                                  ? "Vigente hasta cerrar la causa"
+                                  : `Temporal · Vence: ${formatDateTime(p.expires_at)}`}
+                                {!p.active && " · Inactivo / Revocado"}
                               </p>
                             </div>
-                            <button
-                              onClick={() => handleDownloadDocument(doc)}
-                              className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium shrink-0 transition-colors cursor-pointer"
-                            >
-                              Descargar archivo
-                            </button>
+                            {p.active ? (
+                              <button
+                                onClick={() => handleRevokePermission(p.id)}
+                                className="rounded-lg border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-3 py-1.5 text-xs font-medium shrink-0 cursor-pointer"
+                              >
+                                Revocar
+                              </button>
+                            ) : (
+                              <span className="text-xs font-medium text-[#6B716A]">Finalizado</span>
+                            )}
                           </div>
-                        ))
-                      )}
-                    </div>
-                  </>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
               </section>
             </div>
@@ -851,7 +1382,6 @@ export default function App() {
               )}
             </div>
 
-            {/* Formulario de nuevo plazo */}
             <form
               onSubmit={handleCreateDeadline}
               className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
@@ -871,7 +1401,7 @@ export default function App() {
                     className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                   >
                     <option value="">Seleccionar expediente...</option>
-                    {cases.map((c) => (
+                    {writableCases.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.title}
                       </option>
@@ -917,7 +1447,6 @@ export default function App() {
               </div>
             </form>
 
-            {/* Lista de plazos */}
             <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
               <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                 Agenda de vencimientos ({deadlines.length})
@@ -957,7 +1486,8 @@ export default function App() {
                             <p className="text-base font-semibold text-[#1C1E1C]">{dl.title}</p>
                           </div>
                           <p className="text-sm text-[#565C55] mt-1">
-                            Expediente: <strong className="font-medium text-[#2F332E]">{dl.case_title}</strong>
+                            Expediente:{" "}
+                            <strong className="font-medium text-[#2F332E]">{dl.case_title}</strong>
                           </p>
                           <p className="text-sm text-[#565C55] mt-0.5">
                             Vence: <span className="font-code">{formatDateTime(dl.due_at)}</span>
@@ -969,7 +1499,7 @@ export default function App() {
                           </p>
                         </div>
 
-                        {!isCompleted && (
+                        {!isCompleted && dl.access_level !== "viewer" && (
                           <button
                             onClick={() => handleCompleteDeadline(dl.id)}
                             className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium shrink-0 transition-colors cursor-pointer"
@@ -977,6 +1507,384 @@ export default function App() {
                             Marcar cumplido
                           </button>
                         )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* ==================== TAB: EQUIPO ==================== */}
+        {activeTab === "team" && (
+          <div className="space-y-8">
+            <div>
+              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+                {role === "admin" ? "Equipo e invitaciones" : "Equipo del estudio"}
+              </h2>
+              <p className="mt-1.5 text-[15px] text-[#565C55]">
+                Integrantes habilitados dentro del estudio para colaborar en expedientes mediante permisos explícitos.
+              </p>
+            </div>
+
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Integrantes activos ({teamMembers.length})
+              </h3>
+              <div className="space-y-3">
+                {teamMembers.map((m) => (
+                  <div
+                    key={m.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                  >
+                    <div>
+                      <p className="text-base font-medium text-[#1C1E1C]">
+                        {m.email}
+                        {m.is_self && (
+                          <span className="ml-2 text-xs font-semibold text-[#3E5236]">(Vos)</span>
+                        )}
+                      </p>
+                      <p className="text-sm text-[#565C55] mt-0.5">
+                        Alta: <span className="font-code">{formatDateTime(m.created_at)}</span>
+                      </p>
+                    </div>
+                    <span
+                      className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 ${
+                        m.role === "admin"
+                          ? "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]"
+                          : "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                      }`}
+                    >
+                      {m.role === "admin" ? "Administrador" : "Abogado"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            {role === "admin" && (
+              <>
+                <form
+                  onSubmit={handleSendInvite}
+                  className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
+                >
+                  <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                    Invitar miembro al estudio
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="sm:col-span-2">
+                      <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                        Correo electrónico institucional
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={inviteEmail}
+                        onChange={(e) => setInviteEmail(e.target.value)}
+                        placeholder="abogado@estudio.com"
+                        className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                        Rol asignado
+                      </label>
+                      <select
+                        value={inviteRole}
+                        onChange={(e) => setInviteRole(e.target.value)}
+                        className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                      >
+                        <option value="lawyer">Abogado</option>
+                        <option value="admin">Administrador</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="mt-4">
+                    <button
+                      type="submit"
+                      disabled={inviting}
+                      className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                    >
+                      {inviting ? "Enviando invitación..." : "Enviar invitación por correo"}
+                    </button>
+                  </div>
+                </form>
+
+                <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+                  <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                    Historial de invitaciones ({invitations.length})
+                  </h3>
+                  {invitations.length === 0 ? (
+                    <p className="text-[15px] text-[#666C65]">No hay invitaciones emitidas.</p>
+                  ) : (
+                    <div className="space-y-3">
+                      {invitations.map((inv) => {
+                        const statusClass = inv.accepted_at
+                          ? "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                          : inv.expired
+                          ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
+                          : "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]";
+
+                        const statusLabel = inv.accepted_at
+                          ? "Activada"
+                          : inv.expired
+                          ? "Expirada"
+                          : "Pendiente";
+
+                        return (
+                          <div
+                            key={inv.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                          >
+                            <div>
+                              <p className="text-base font-medium text-[#1C1E1C]">{inv.email}</p>
+                              <p className="text-sm text-[#565C55] mt-0.5">
+                                Rol: {inv.role === "admin" ? "Administrador" : "Abogado"} · Expira:{" "}
+                                <span className="font-code">{formatDateTime(inv.expires_at)}</span>
+                              </p>
+                            </div>
+                            <span
+                              className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 ${statusClass}`}
+                            >
+                              {statusLabel}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ==================== TAB: MI CUENTA ==================== */}
+        {activeTab === "account" && (
+          <div className="space-y-8">
+            <div>
+              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+                Mi cuenta
+              </h2>
+              <p className="mt-1.5 text-[15px] text-[#565C55]">
+                Información de tu perfil institucional y gestión de credenciales.
+              </p>
+            </div>
+
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Perfil institucional
+              </h3>
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-[15px]">
+                <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
+                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Correo</dt>
+                  <dd className="mt-1 font-medium text-[#1C1E1C]">
+                    {accountInfo?.email || userEmail}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
+                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Estudio</dt>
+                  <dd className="mt-1 font-medium text-[#1C1E1C]">
+                    {accountInfo?.tenant_name || "—"}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
+                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Rol</dt>
+                  <dd className="mt-1 font-medium text-[#1C1E1C]">
+                    {(accountInfo?.role || role) === "admin" ? "Administrador del estudio" : "Abogado"}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
+                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Cuenta creada</dt>
+                  <dd className="mt-1 font-code text-sm text-[#1C1E1C]">
+                    {formatDateTime(accountInfo?.created_at)}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+
+            <form
+              onSubmit={handleChangePassword}
+              className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-4 max-w-xl"
+            >
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                Cambiar contraseña
+              </h3>
+              <div>
+                <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                  Contraseña actual
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                  className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                  Nueva contraseña (mínimo 10 caracteres)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                  Confirmar nueva contraseña
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  value={confirmNewPw}
+                  onChange={(e) => setConfirmNewPw(e.target.value)}
+                  className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={pwSaving}
+                className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+              >
+                {pwSaving ? "Actualizando..." : "Actualizar contraseña"}
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* ==================== TAB: MODO EMERGENCIA (BREAK-GLASS) ==================== */}
+        {activeTab === "emergency" && role === "admin" && (
+          <div className="space-y-8">
+            <div>
+              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+                Modo Emergencia (Break-Glass)
+              </h2>
+              <p className="mt-1.5 text-[15px] text-[#565C55]">
+                Acceso temporal por 24 horas para continuidad operativa. Exige motivo obligatorio, notifica inmediatamente por correo al Propietario y sella el evento en la cadena SHA-256.
+              </p>
+            </div>
+
+            {emergencyCaseId && (
+              <form
+                onSubmit={handleActivateEmergency}
+                className="rounded-2xl border border-[#E3C1C6] bg-[#F9ECEE] p-6 space-y-4"
+              >
+                <h3 className="font-editorial text-2xl font-medium text-[#7D222D]">
+                  Declarar motivo de emergencia
+                </h3>
+                <p className="text-sm text-[#6E232C]">
+                  Expediente:{" "}
+                  <strong>
+                    {adminDirectory.find((c) => c.id === emergencyCaseId)?.title}
+                  </strong>
+                </p>
+                <div>
+                  <label className="block text-sm font-medium text-[#6E232C] mb-1.5">
+                    Justificación obligatoria (mínimo 10 caracteres)
+                  </label>
+                  <textarea
+                    required
+                    minLength={10}
+                    rows={3}
+                    value={emergencyReason}
+                    onChange={(e) => setEmergencyReason(e.target.value)}
+                    placeholder="Ej. Licencia médica del abogado titular con vencimiento de apelación mañana."
+                    className="w-full rounded-xl border border-[#E3C1C6] bg-white px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#7D222D] focus:outline-none focus:ring-2 focus:ring-[#7D222D]/20"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="submit"
+                    disabled={emergencyLoading}
+                    className="rounded-xl bg-[#7D222D] hover:bg-[#661B24] disabled:opacity-60 text-[#F7F6F2] px-5 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                  >
+                    {emergencyLoading
+                      ? "Activando y notificando..."
+                      : "Confirmar acceso de emergencia (24h)"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmergencyCaseId("");
+                      setEmergencyReason("");
+                    }}
+                    className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-white px-5 py-2.5 text-sm font-medium cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Directorio mínimo de causas del estudio ({adminDirectory.length})
+              </h3>
+              {adminDirectory.length === 0 ? (
+                <p className="text-[15px] text-[#666C65]">No hay expedientes en el estudio.</p>
+              ) : (
+                <div className="space-y-3">
+                  {adminDirectory.map((c) => {
+                    const badge = accessBadge(c.access_level);
+                    return (
+                      <div
+                        key={c.id}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${badge.cls}`}
+                            >
+                              {badge.label}
+                            </span>
+                            {c.reference_code && (
+                              <span className="font-code text-xs rounded-md bg-white border border-[#DCD8CC] px-2 py-0.5 text-[#3B403A]">
+                                {c.reference_code}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-base font-semibold text-[#1C1E1C] mt-1">{c.title}</p>
+                          <p className="text-sm text-[#565C55] mt-0.5">
+                            Propietario: <strong className="font-medium">{c.owner_email}</strong>
+                            {c.emergency_active && (
+                              <span className="ml-2 text-[#7D222D] font-medium">
+                                · Emergencia vence: {formatDateTime(c.emergency_expires_at)}
+                              </span>
+                            )}
+                          </p>
+                        </div>
+
+                        <div className="shrink-0">
+                          {c.access_level === "owner" ? (
+                            <span className="text-xs font-medium text-[#565C55]">Sos propietario</span>
+                          ) : c.emergency_active ? (
+                            <button
+                              onClick={() => handleEndEmergency(c.id)}
+                              className="rounded-xl border border-[#7D222D] text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium cursor-pointer"
+                            >
+                              Finalizar emergencia
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => {
+                                setEmergencyCaseId(c.id);
+                                setEmergencyReason("");
+                              }}
+                              className="rounded-xl bg-[#7D222D] hover:bg-[#661B24] text-[#F7F6F2] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                            >
+                              Activar emergencia (24h)
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -1041,111 +1949,6 @@ export default function App() {
                 </div>
               )}
             </div>
-          </div>
-        )}
-
-        {/* ==================== TAB: EQUIPO E INVITACIONES ==================== */}
-        {activeTab === "team" && role === "admin" && (
-          <div className="space-y-8">
-            <div>
-              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
-                Equipo e invitaciones
-              </h2>
-              <p className="mt-1.5 text-[15px] text-[#565C55]">
-                Solo se admiten invitaciones hacia dominios institucionales autorizados para este estudio.
-              </p>
-            </div>
-
-            <form
-              onSubmit={handleSendInvite}
-              className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
-            >
-              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
-                Invitar miembro al estudio
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="sm:col-span-2">
-                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
-                    Correo electrónico institucional
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
-                    placeholder="abogado@estudio.com"
-                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
-                    Rol asignado
-                  </label>
-                  <select
-                    value={inviteRole}
-                    onChange={(e) => setInviteRole(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
-                  >
-                    <option value="lawyer">Abogado</option>
-                    <option value="admin">Administrador</option>
-                  </select>
-                </div>
-              </div>
-              <div className="mt-4">
-                <button
-                  type="submit"
-                  disabled={inviting}
-                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
-                >
-                  {inviting ? "Enviando invitación..." : "Enviar invitación por correo"}
-                </button>
-              </div>
-            </form>
-
-            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
-              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
-                Historial de invitaciones ({invitations.length})
-              </h3>
-              {invitations.length === 0 ? (
-                <p className="text-[15px] text-[#666C65]">No hay invitaciones emitidas.</p>
-              ) : (
-                <div className="space-y-3">
-                  {invitations.map((inv) => {
-                    const statusClass = inv.accepted_at
-                      ? "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
-                      : inv.expired
-                      ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
-                      : "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]";
-
-                    const statusLabel = inv.accepted_at
-                      ? "Activada"
-                      : inv.expired
-                      ? "Expirada"
-                      : "Pendiente";
-
-                    return (
-                      <div
-                        key={inv.id}
-                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
-                      >
-                        <div>
-                          <p className="text-base font-medium text-[#1C1E1C]">{inv.email}</p>
-                          <p className="text-sm text-[#565C55] mt-0.5">
-                            Rol: {inv.role === "admin" ? "Administrador" : "Abogado"} · Expira:{" "}
-                            <span className="font-code">{formatDateTime(inv.expires_at)}</span>
-                          </p>
-                        </div>
-                        <span
-                          className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 ${statusClass}`}
-                        >
-                          {statusLabel}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
           </div>
         )}
       </main>

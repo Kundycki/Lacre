@@ -36,8 +36,36 @@ static std::string get_env_or(const char* name, const std::string& fallback) {
     return (val != nullptr && *val != '\0') ? std::string(val) : fallback;
 }
 
+static std::string trim_copy(const std::string& s) {
+    std::size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    std::size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
 static bool is_valid_role(const std::string& role) {
     return role == "admin" || role == "lawyer";
+}
+
+static bool can_write_case(const std::string& access_level) {
+    return access_level == "owner" || access_level == "editor" || access_level == "emergency_owner";
+}
+
+static std::string resolve_case_access(
+    pqxx::work& tx,
+    const std::string& case_id,
+    const std::string& user_id
+) {
+    auto res = tx.exec_params1(
+        "SELECT resolve_case_access($1::uuid, $2::uuid)",
+        case_id, user_id
+    );
+    return res[0].as<std::string>();
 }
 
 static std::string extract_email_domain(const std::string& email) {
@@ -153,7 +181,6 @@ static bool dispatch_single_deadline_alert(
     pqxx::work tx(conn);
     tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
-    // Bloquea la fila y garantiza idempotencia si dos hilos o el botón manual compiten
     auto locked = tx.exec_params(
         "SELECT 1 FROM deadlines "
         "WHERE id = $1::uuid AND status = 'pending' AND notified_at IS NULL "
@@ -165,10 +192,10 @@ static bool dispatch_single_deadline_alert(
         return false;
     }
 
-    const std::string recipient = raw_recipient.empty() ? "admin@boveda.local" : raw_recipient;
-    const std::string subject = "[ALERTA PLAZO] " + dl_title + " - " + case_title;
+    const std::string recipient = raw_recipient.empty() ? "admin@lacre.local" : raw_recipient;
+    const std::string subject = "[Lacre - Alerta de Plazo] " + dl_title + " - " + case_title;
     const std::string mail_body =
-        "Recordatorio de vencimiento procesal:\r\n\r\n"
+        "Recordatorio de vencimiento procesal en Lacre:\r\n\r\n"
         "Expediente: " + case_title + "\r\n"
         "Plazo: " + dl_title + "\r\n"
         "Vence: " + due_at + "\r\n"
@@ -194,7 +221,6 @@ static long long run_alert_worker_cycle(
         "FROM fetch_due_deadlines_for_worker($1::int)",
         window_hours
     );
-    
     tx.commit();
 
     long long sent = 0;
@@ -250,7 +276,7 @@ int main() {
     boveda::mailer::SmtpConfig smtp_cfg;
     smtp_cfg.host = get_env_or("SMTP_HOST", "127.0.0.1");
     smtp_cfg.port = std::stoi(get_env_or("SMTP_PORT", "1025"));
-    smtp_cfg.from = get_env_or("SMTP_FROM", "alertas@boveda.local");
+    smtp_cfg.from = get_env_or("SMTP_FROM", "alertas@lacre.local");
 
     const int worker_interval_sec = std::max(5, std::stoi(get_env_or("ALERT_WORKER_INTERVAL_SEC", "60")));
     const int worker_window_hours = std::max(1, std::stoi(get_env_or("ALERT_WINDOW_HOURS", "48")));
@@ -290,7 +316,9 @@ int main() {
         .methods(
             crow::HTTPMethod::GET,
             crow::HTTPMethod::POST,
+            crow::HTTPMethod::PUT,
             crow::HTTPMethod::PATCH,
+            crow::HTTPMethod::DELETE,
             crow::HTTPMethod::OPTIONS
         );
 
@@ -312,6 +340,10 @@ int main() {
             return crow::response(500, err);
         }
     });
+
+    // =========================================================================
+    // AUTENTICACION
+    // =========================================================================
 
     CROW_ROUTE(app, "/auth/register").methods(crow::HTTPMethod::POST)([conn_str](const crow::request& req) {
         if (get_env_or("ALLOW_PUBLIC_REGISTER", "0") != "1") {
@@ -405,6 +437,7 @@ int main() {
 
             crow::json::wvalue res;
             res["token"] = token;
+            res["user_id"] = user_id;
             res["role"] = role;
             res["expires_in"] = 3600;
             return crow::response(200, res);
@@ -474,6 +507,151 @@ int main() {
         }
     });
 
+    // =========================================================================
+    // MI CUENTA Y DIRECTORIO DE EQUIPO
+    // =========================================================================
+
+    CROW_ROUTE(app, "/account/me").methods(crow::HTTPMethod::GET)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto rows = tx.exec_params(
+                    "SELECT u.id::text, u.email, u.role, u.created_at::text, t.name "
+                    "FROM users u "
+                    "JOIN tenants t ON t.id = u.tenant_id "
+                    "WHERE u.id = $1::uuid",
+                    claims->user_id
+                );
+                tx.commit();
+
+                if (rows.empty()) {
+                    return crow::response(404, R"({"error":"Usuario no encontrado"})");
+                }
+
+                const auto& r = rows[0];
+                crow::json::wvalue res;
+                res["id"] = r[0].as<std::string>();
+                res["email"] = r[1].as<std::string>();
+                res["role"] = r[2].as<std::string>();
+                res["created_at"] = r[3].as<std::string>();
+                res["tenant_id"] = claims->tenant_id;
+                res["tenant_name"] = r[4].as<std::string>();
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/account/password").methods(crow::HTTPMethod::PATCH)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            auto body = crow::json::load(req.body);
+            if (!body || !body.has("current_password") || !body.has("new_password")) {
+                return crow::response(400, R"({"error":"Faltan current_password o new_password"})");
+            }
+
+            const std::string current_pw = body["current_password"].s();
+            const std::string new_pw = body["new_password"].s();
+
+            if (new_pw.size() < 10) {
+                return crow::response(400, R"({"error":"La nueva password debe tener al menos 10 caracteres"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto rows = tx.exec_params(
+                    "SELECT password_hash FROM users WHERE id = $1::uuid",
+                    claims->user_id
+                );
+                if (rows.empty()) {
+                    return crow::response(404, R"({"error":"Usuario no encontrado"})");
+                }
+
+                if (!boveda::crypto::verify_password(current_pw, rows[0][0].as<std::string>())) {
+                    return crow::response(401, R"({"error":"La password actual es incorrecta"})");
+                }
+
+                const std::string new_hash = boveda::crypto::hash_password(new_pw);
+                tx.exec_params(
+                    "UPDATE users SET password_hash = $1 WHERE id = $2::uuid",
+                    new_hash, claims->user_id
+                );
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "user.password_changed", "user", claims->user_id);
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["status"] = "ok";
+                res["message"] = "Password actualizada correctamente";
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/team/members").methods(crow::HTTPMethod::GET)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto rows = tx.exec(
+                    "SELECT id::text, email, role, created_at::text "
+                    "FROM users "
+                    "ORDER BY (role = 'admin') DESC, email ASC"
+                );
+                tx.commit();
+
+                std::vector<crow::json::wvalue> items;
+                items.reserve(rows.size());
+                for (const auto& r : rows) {
+                    crow::json::wvalue item;
+                    item["id"] = r[0].as<std::string>();
+                    item["email"] = r[1].as<std::string>();
+                    item["role"] = r[2].as<std::string>();
+                    item["created_at"] = r[3].as<std::string>();
+                    item["is_self"] = (r[0].as<std::string>() == claims->user_id);
+                    items.push_back(std::move(item));
+                }
+
+                crow::json::wvalue res;
+                res["count"] = static_cast<long long>(items.size());
+                res["members"] = std::move(items);
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+
     CROW_ROUTE(app, "/team/invitations").methods(crow::HTTPMethod::POST)(
         [conn_str, jwt_secret, smtp_cfg](const crow::request& req) {
             const auto claims = require_auth(req, jwt_secret);
@@ -535,14 +713,14 @@ int main() {
                 const std::string invite_link = app_url + "/?invite=" + raw_token;
 
                 const std::string mail_body =
-                    "Fuiste invitado a Boveda Legal con rol " + role + ".\r\n\r\n"
+                    "Fuiste invitado a Lacre con rol " + role + ".\r\n\r\n"
                     "Activa tu cuenta en las proximas 48 horas desde este enlace:\r\n" +
                     invite_link + "\r\n";
 
                 boveda::mailer::send_mail(
                     smtp_cfg,
                     email,
-                    "[Boveda Legal] Invitacion de acceso institucional",
+                    "[Lacre] Invitacion de acceso institucional",
                     mail_body
                 );
 
@@ -610,6 +788,10 @@ int main() {
         }
     );
 
+    // =========================================================================
+    // EXPEDIENTES (ETHICAL WALL + CIERRE + PERMISOS + BREAK-GLASS)
+    // =========================================================================
+
     CROW_ROUTE(app, "/cases").methods(crow::HTTPMethod::GET)([conn_str, jwt_secret](const crow::request& req) {
         const auto claims = require_auth(req, jwt_secret);
         if (!claims) {
@@ -621,10 +803,15 @@ int main() {
             pqxx::work tx(conn);
             tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
-            auto rows = tx.exec(
-                "SELECT id::text, title, COALESCE(reference_code, ''), created_at::text "
-                "FROM cases "
-                "ORDER BY created_at DESC"
+            auto rows = tx.exec_params(
+                "SELECT c.id::text, c.title, COALESCE(c.reference_code, ''), c.created_at::text, "
+                "       c.status, COALESCE(c.closed_at::text, ''), c.owner_id::text, u.email, "
+                "       resolve_case_access(c.id, $1::uuid) AS access_level "
+                "FROM cases c "
+                "JOIN users u ON u.id = c.owner_id "
+                "WHERE resolve_case_access(c.id, $1::uuid) <> 'none' "
+                "ORDER BY c.created_at DESC",
+                claims->user_id
             );
             tx.commit();
 
@@ -636,6 +823,11 @@ int main() {
                 item["title"] = r[1].as<std::string>();
                 item["reference_code"] = r[2].as<std::string>();
                 item["created_at"] = r[3].as<std::string>();
+                item["status"] = r[4].as<std::string>();
+                item["closed_at"] = r[5].as<std::string>();
+                item["owner_id"] = r[6].as<std::string>();
+                item["owner_email"] = r[7].as<std::string>();
+                item["access_level"] = r[8].as<std::string>();
                 items.push_back(std::move(item));
             }
 
@@ -673,10 +865,10 @@ int main() {
             tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
             auto inserted = tx.exec_params1(
-                "INSERT INTO cases (tenant_id, title, reference_code) "
-                "VALUES ($1::uuid, $2, NULLIF($3, '')) "
+                "INSERT INTO cases (tenant_id, owner_id, title, reference_code) "
+                "VALUES ($1::uuid, $2::uuid, $3, NULLIF($4, '')) "
                 "RETURNING id::text",
-                tenant_id, title, ref_code
+                tenant_id, actor_id, title, ref_code
             );
 
             const std::string case_id = inserted[0].as<std::string>();
@@ -686,7 +878,10 @@ int main() {
             crow::json::wvalue res;
             res["id"] = case_id;
             res["tenant_id"] = tenant_id;
+            res["owner_id"] = actor_id;
             res["title"] = title;
+            res["status"] = "open";
+            res["access_level"] = "owner";
             return crow::response(201, res);
         } catch (const std::exception& ex) {
             crow::json::wvalue err;
@@ -694,6 +889,458 @@ int main() {
             return crow::response(400, err);
         }
     });
+
+    CROW_ROUTE(app, "/cases/<string>/close").methods(crow::HTTPMethod::PATCH)(
+        [conn_str, jwt_secret](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                if (resolve_case_access(tx, case_id, claims->user_id) != "owner") {
+                    return crow::response(403, R"({"error":"Solo el propietario del expediente puede cerrarlo"})");
+                }
+
+                auto updated = tx.exec_params(
+                    "UPDATE cases SET status = 'closed', closed_at = now() "
+                    "WHERE id = $1::uuid AND status = 'open' "
+                    "RETURNING closed_at::text",
+                    case_id
+                );
+                if (updated.empty()) {
+                    return crow::response(400, R"({"error":"El expediente ya se encuentra cerrado"})");
+                }
+
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "case.closed", "case", case_id);
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["id"] = case_id;
+                res["status"] = "closed";
+                res["closed_at"] = updated[0][0].as<std::string>();
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/cases/<string>/permissions").methods(crow::HTTPMethod::GET)(
+        [conn_str, jwt_secret](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                if (resolve_case_access(tx, case_id, claims->user_id) != "owner") {
+                    return crow::response(403, R"({"error":"Solo el propietario puede consultar los permisos del expediente"})");
+                }
+
+                auto rows = tx.exec_params(
+                    "SELECT p.id::text, p.grantee_id::text, u.email, u.role, p.access_level, "
+                    "       p.grant_type, COALESCE(p.expires_at::text, ''), COALESCE(p.revoked_at::text, ''), "
+                    "       p.created_at::text, "
+                    "       (p.revoked_at IS NULL AND ("
+                    "         (p.grant_type = 'until_closed' AND c.status = 'open') OR "
+                    "         (p.grant_type = 'temporary' AND p.expires_at > now())"
+                    "       )) AS active "
+                    "FROM case_permissions p "
+                    "JOIN users u ON u.id = p.grantee_id "
+                    "JOIN cases c ON c.id = p.case_id "
+                    "WHERE p.case_id = $1::uuid "
+                    "ORDER BY p.created_at DESC",
+                    case_id
+                );
+                tx.commit();
+
+                std::vector<crow::json::wvalue> items;
+                items.reserve(rows.size());
+                for (const auto& r : rows) {
+                    crow::json::wvalue item;
+                    item["id"] = r[0].as<std::string>();
+                    item["grantee_id"] = r[1].as<std::string>();
+                    item["grantee_email"] = r[2].as<std::string>();
+                    item["grantee_role"] = r[3].as<std::string>();
+                    item["access_level"] = r[4].as<std::string>();
+                    item["grant_type"] = r[5].as<std::string>();
+                    item["expires_at"] = r[6].as<std::string>();
+                    item["revoked_at"] = r[7].as<std::string>();
+                    item["created_at"] = r[8].as<std::string>();
+                    item["active"] = r[9].as<bool>();
+                    items.push_back(std::move(item));
+                }
+
+                crow::json::wvalue res;
+                res["case_id"] = case_id;
+                res["count"] = static_cast<long long>(items.size());
+                res["permissions"] = std::move(items);
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/cases/<string>/permissions").methods(crow::HTTPMethod::POST)(
+        [conn_str, jwt_secret](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            auto body = crow::json::load(req.body);
+            if (!body || !body.has("grantee_id") || !body.has("access_level") || !body.has("grant_type")) {
+                return crow::response(400, R"({"error":"Faltan grantee_id, access_level o grant_type"})");
+            }
+
+            const std::string grantee_id = body["grantee_id"].s();
+            const std::string access_level = body["access_level"].s();
+            const std::string grant_type = body["grant_type"].s();
+            int hours = 24;
+            if (body.has("hours") && body["hours"].i() > 0) {
+                hours = std::min(720, static_cast<int>(body["hours"].i()));
+            }
+
+            if (access_level != "viewer" && access_level != "editor") {
+                return crow::response(400, R"({"error":"access_level invalido: use 'viewer' o 'editor'"})");
+            }
+            if (grant_type != "temporary" && grant_type != "until_closed") {
+                return crow::response(400, R"({"error":"grant_type invalido: use 'temporary' o 'until_closed'"})");
+            }
+            if (grantee_id == claims->user_id) {
+                return crow::response(400, R"({"error":"Ya sos el propietario de este expediente"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                if (resolve_case_access(tx, case_id, claims->user_id) != "owner") {
+                    return crow::response(403, R"({"error":"Solo el propietario puede otorgar permisos en este expediente"})");
+                }
+
+                auto grantee_check = tx.exec_params(
+                    "SELECT email FROM users WHERE id = $1::uuid",
+                    grantee_id
+                );
+                if (grantee_check.empty()) {
+                    return crow::response(404, R"({"error":"Usuario destinatario no encontrado en este estudio"})");
+                }
+
+                // Revoca cualquier permiso previo activo para ese mismo usuario en la causa
+                tx.exec_params(
+                    "UPDATE case_permissions SET revoked_at = now() "
+                    "WHERE case_id = $1::uuid AND grantee_id = $2::uuid AND revoked_at IS NULL",
+                    case_id, grantee_id
+                );
+
+                pqxx::row inserted;
+                if (grant_type == "temporary") {
+                    inserted = tx.exec_params1(
+                        "INSERT INTO case_permissions ("
+                        "  tenant_id, case_id, grantee_id, granted_by, access_level, grant_type, expires_at"
+                        ") VALUES ("
+                        "  $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, 'temporary', now() + make_interval(hours => $6::int)"
+                        ") RETURNING id::text, COALESCE(expires_at::text, '')",
+                        claims->tenant_id, case_id, grantee_id, claims->user_id, access_level, hours
+                    );
+                } else {
+                    inserted = tx.exec_params1(
+                        "INSERT INTO case_permissions ("
+                        "  tenant_id, case_id, grantee_id, granted_by, access_level, grant_type, expires_at"
+                        ") VALUES ("
+                        "  $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, 'until_closed', NULL"
+                        ") RETURNING id::text, COALESCE(expires_at::text, '')",
+                        claims->tenant_id, case_id, grantee_id, claims->user_id, access_level
+                    );
+                }
+
+                const std::string perm_id = inserted[0].as<std::string>();
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "case.permission_granted", "case_permission", perm_id);
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["id"] = perm_id;
+                res["case_id"] = case_id;
+                res["grantee_id"] = grantee_id;
+                res["grantee_email"] = grantee_check[0][0].as<std::string>();
+                res["access_level"] = access_level;
+                res["grant_type"] = grant_type;
+                res["expires_at"] = inserted[1].as<std::string>();
+                return crow::response(201, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/cases/<string>/permissions/<string>").methods(crow::HTTPMethod::DELETE)(
+        [conn_str, jwt_secret](const crow::request& req, const std::string& case_id, const std::string& perm_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                if (resolve_case_access(tx, case_id, claims->user_id) != "owner") {
+                    return crow::response(403, R"({"error":"Solo el propietario puede revocar permisos"})");
+                }
+
+                auto updated = tx.exec_params(
+                    "UPDATE case_permissions SET revoked_at = now() "
+                    "WHERE id = $1::uuid AND case_id = $2::uuid AND revoked_at IS NULL "
+                    "RETURNING id::text",
+                    perm_id, case_id
+                );
+                if (updated.empty()) {
+                    return crow::response(404, R"({"error":"Permiso no encontrado o ya revocado"})");
+                }
+
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "case.permission_revoked", "case_permission", perm_id);
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["id"] = perm_id;
+                res["revoked"] = true;
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    // Directorio minimo de causas del estudio para Break-Glass (sin documentos ni plazos)
+    CROW_ROUTE(app, "/admin/cases/directory").methods(crow::HTTPMethod::GET)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Permisos insuficientes: se requiere rol admin"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto rows = tx.exec_params(
+                    "SELECT c.id::text, c.title, COALESCE(c.reference_code, ''), c.status, "
+                    "       c.owner_id::text, u.email, c.created_at::text, "
+                    "       resolve_case_access(c.id, $1::uuid) AS access_level, "
+                    "       COALESCE(( "
+                    "         SELECT e.expires_at::text FROM case_emergency_access e "
+                    "         WHERE e.case_id = c.id AND e.admin_id = $1::uuid "
+                    "           AND e.ended_at IS NULL AND e.expires_at > now() "
+                    "         ORDER BY e.created_at DESC LIMIT 1 "
+                    "       ), '') AS emergency_expires_at "
+                    "FROM cases c "
+                    "JOIN users u ON u.id = c.owner_id "
+                    "ORDER BY c.created_at DESC",
+                    claims->user_id
+                );
+                tx.commit();
+
+                std::vector<crow::json::wvalue> items;
+                items.reserve(rows.size());
+                for (const auto& r : rows) {
+                    const std::string em_exp = r[8].as<std::string>();
+                    crow::json::wvalue item;
+                    item["id"] = r[0].as<std::string>();
+                    item["title"] = r[1].as<std::string>();
+                    item["reference_code"] = r[2].as<std::string>();
+                    item["status"] = r[3].as<std::string>();
+                    item["owner_id"] = r[4].as<std::string>();
+                    item["owner_email"] = r[5].as<std::string>();
+                    item["created_at"] = r[6].as<std::string>();
+                    item["access_level"] = r[7].as<std::string>();
+                    item["emergency_active"] = !em_exp.empty();
+                    item["emergency_expires_at"] = em_exp;
+                    items.push_back(std::move(item));
+                }
+
+                crow::json::wvalue res;
+                res["count"] = static_cast<long long>(items.size());
+                res["cases"] = std::move(items);
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/cases/<string>/emergency-access").methods(crow::HTTPMethod::POST)(
+        [conn_str, jwt_secret, smtp_cfg](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Solo administradores pueden activar el Modo Emergencia"})");
+            }
+
+            auto body = crow::json::load(req.body);
+            if (!body || !body.has("reason")) {
+                return crow::response(400, R"({"error":"Debes ingresar un motivo obligatorio"})");
+            }
+
+            const std::string reason = trim_copy(std::string(body["reason"].s()));
+            if (reason.size() < 10) {
+                return crow::response(400, R"({"error":"El motivo de emergencia debe tener al menos 10 caracteres"})");
+            }
+
+            int hours = 24;
+            if (body.has("hours") && body["hours"].i() > 0) {
+                hours = std::min(48, static_cast<int>(body["hours"].i()));
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto case_rows = tx.exec_params(
+                    "SELECT c.title, c.owner_id::text, u.email "
+                    "FROM cases c JOIN users u ON u.id = c.owner_id "
+                    "WHERE c.id = $1::uuid",
+                    case_id
+                );
+                if (case_rows.empty()) {
+                    return crow::response(404, R"({"error":"Expediente no encontrado en este estudio"})");
+                }
+
+                const std::string case_title = case_rows[0][0].as<std::string>();
+                const std::string owner_id = case_rows[0][1].as<std::string>();
+                const std::string owner_email = case_rows[0][2].as<std::string>();
+
+                if (owner_id == claims->user_id) {
+                    return crow::response(400, R"({"error":"Ya sos el propietario de este expediente"})");
+                }
+
+                auto admin_row = tx.exec_params1(
+                    "SELECT email FROM users WHERE id = $1::uuid",
+                    claims->user_id
+                );
+                const std::string admin_email = admin_row[0].as<std::string>();
+
+                auto inserted = tx.exec_params1(
+                    "INSERT INTO case_emergency_access (tenant_id, case_id, admin_id, reason, expires_at) "
+                    "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, now() + make_interval(hours => $5::int)) "
+                    "RETURNING id::text, expires_at::text",
+                    claims->tenant_id, case_id, claims->user_id, reason, hours
+                );
+
+                const std::string em_id = inserted[0].as<std::string>();
+                const std::string expires_at = inserted[1].as<std::string>();
+
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "case.emergency_access_granted", "case_emergency", em_id);
+
+                const std::string mail_body =
+                    "AVISO DE SEGURIDAD — MODO EMERGENCIA (BREAK-GLASS) ACTIVADO\r\n\r\n"
+                    "Un administrador activo acceso temporal de emergencia sobre un expediente de tu titularidad en Lacre.\r\n\r\n"
+                    "Expediente: " + case_title + "\r\n"
+                    "Administrador: " + admin_email + "\r\n"
+                    "Motivo declarado: " + reason + "\r\n"
+                    "Vencimiento automatico: " + expires_at + "\r\n"
+                    "Registro de emergencia ID: " + em_id + "\r\n\r\n"
+                    "Tu titularidad permanece intacta y toda actividad queda sellada en la cadena de auditoria SHA-256.\r\n";
+
+                boveda::mailer::send_mail(
+                    smtp_cfg,
+                    owner_email,
+                    "[Lacre - ALERTA BREAK-GLASS] Acceso de emergencia a: " + case_title,
+                    mail_body
+                );
+
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["id"] = em_id;
+                res["case_id"] = case_id;
+                res["reason"] = reason;
+                res["expires_at"] = expires_at;
+                res["notified_owner"] = owner_email;
+                return crow::response(201, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/cases/<string>/emergency-access/end").methods(crow::HTTPMethod::POST)(
+        [conn_str, jwt_secret](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Permisos insuficientes: se requiere rol admin"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto updated = tx.exec_params(
+                    "UPDATE case_emergency_access SET ended_at = now() "
+                    "WHERE case_id = $1::uuid AND admin_id = $2::uuid "
+                    "  AND ended_at IS NULL AND expires_at > now() "
+                    "RETURNING id::text",
+                    case_id, claims->user_id
+                );
+                if (updated.empty()) {
+                    return crow::response(404, R"({"error":"No tenes un acceso de emergencia activo en este expediente"})");
+                }
+
+                for (const auto& r : updated) {
+                    append_audit_event(tx, claims->tenant_id, claims->user_id, "case.emergency_access_ended", "case_emergency", r[0].as<std::string>());
+                }
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["case_id"] = case_id;
+                res["ended"] = true;
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    // =========================================================================
+    // DOCUMENTOS CIFRADOS (AES-256-GCM + REGLA DE AUTORIA PARA VISITANTES)
+    // =========================================================================
 
     CROW_ROUTE(app, "/cases/<string>/documents").methods(crow::HTTPMethod::GET)(
         [conn_str, jwt_secret](const crow::request& req, const std::string& case_id) {
@@ -707,16 +1354,18 @@ int main() {
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
-                auto case_check = tx.exec_params("SELECT 1 FROM cases WHERE id = $1::uuid", case_id);
-                if (case_check.empty()) {
-                    return crow::response(404, R"({"error":"Expediente no encontrado para este estudio"})");
+                const std::string access = resolve_case_access(tx, case_id, claims->user_id);
+                if (access == "none") {
+                    return crow::response(403, R"({"error":"No tenes permiso para acceder a este expediente"})");
                 }
 
                 auto rows = tx.exec_params(
-                    "SELECT id::text, filename, mime_type, size_bytes, sha256_plaintext, created_at::text "
-                    "FROM documents "
-                    "WHERE case_id = $1::uuid "
-                    "ORDER BY created_at DESC",
+                    "SELECT d.id::text, d.filename, d.mime_type, d.size_bytes, d.sha256_plaintext, "
+                    "       d.created_at::text, COALESCE(d.uploaded_by::text, ''), COALESCE(u.email, '') "
+                    "FROM documents d "
+                    "LEFT JOIN users u ON u.id = d.uploaded_by "
+                    "WHERE d.case_id = $1::uuid "
+                    "ORDER BY d.created_at DESC",
                     case_id
                 );
                 tx.commit();
@@ -724,6 +1373,10 @@ int main() {
                 std::vector<crow::json::wvalue> items;
                 items.reserve(rows.size());
                 for (const auto& r : rows) {
+                    const std::string uploaded_by = r[6].as<std::string>();
+                    const bool can_edit = (access == "owner") ||
+                                          (can_write_case(access) && uploaded_by == claims->user_id);
+
                     crow::json::wvalue item;
                     item["id"] = r[0].as<std::string>();
                     item["filename"] = r[1].as<std::string>();
@@ -731,11 +1384,15 @@ int main() {
                     item["size_bytes"] = r[3].as<long long>();
                     item["sha256"] = r[4].as<std::string>();
                     item["created_at"] = r[5].as<std::string>();
+                    item["uploaded_by"] = uploaded_by;
+                    item["uploaded_by_email"] = r[7].as<std::string>();
+                    item["can_edit"] = can_edit;
                     items.push_back(std::move(item));
                 }
 
                 crow::json::wvalue res;
                 res["case_id"] = case_id;
+                res["access_level"] = access;
                 res["count"] = static_cast<long long>(items.size());
                 res["documents"] = std::move(items);
                 return crow::response(200, res);
@@ -767,27 +1424,27 @@ int main() {
             if (mime_type.empty()) mime_type = "application/octet-stream";
 
             try {
-                const std::string sha256_plain = boveda::crypto::sha256_hex(req.body);
-                const std::string aad = tenant_id + "|" + case_id;
-                const auto sealed = boveda::crypto::envelope_encrypt(master_key, req.body, aad);
-
                 pqxx::connection conn(conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
-                auto case_check = tx.exec_params("SELECT 1 FROM cases WHERE id = $1::uuid", case_id);
-                if (case_check.empty()) {
-                    return crow::response(404, R"({"error":"Expediente no encontrado para este estudio"})");
+                const std::string access = resolve_case_access(tx, case_id, actor_id);
+                if (!can_write_case(access)) {
+                    return crow::response(403, R"({"error":"Solo propietarios, editores o modo emergencia pueden subir documentos"})");
                 }
+
+                const std::string sha256_plain = boveda::crypto::sha256_hex(req.body);
+                const std::string aad = tenant_id + "|" + case_id;
+                const auto sealed = boveda::crypto::envelope_encrypt(master_key, req.body, aad);
 
                 auto inserted = tx.exec_params1(
                     "INSERT INTO documents ("
-                    "  tenant_id, case_id, filename, mime_type, size_bytes, sha256_plaintext, "
+                    "  tenant_id, case_id, uploaded_by, filename, mime_type, size_bytes, sha256_plaintext, "
                     "  wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag"
                     ") VALUES ("
-                    "  $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11"
+                    "  $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12"
                     ") RETURNING id::text",
-                    tenant_id, case_id, filename, mime_type,
+                    tenant_id, case_id, actor_id, filename, mime_type,
                     static_cast<long long>(req.body.size()), sha256_plain,
                     sealed.wrapped_dek_hex, sealed.dek_nonce_hex, sealed.dek_tag_hex,
                     sealed.doc_nonce_hex, sealed.doc_tag_hex
@@ -816,6 +1473,7 @@ int main() {
                 res["filename"] = filename;
                 res["size_bytes"] = static_cast<long long>(req.body.size());
                 res["sha256"] = sha256_plain;
+                res["uploaded_by"] = actor_id;
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
                 crow::json::wvalue err;
@@ -852,6 +1510,11 @@ int main() {
 
                 const auto& r = rows[0];
                 const std::string case_id = r[0].as<std::string>();
+
+                if (resolve_case_access(tx, case_id, actor_id) == "none") {
+                    return crow::response(403, R"({"error":"No tenes permiso para descargar documentos de este expediente"})");
+                }
+
                 const std::string filename = r[1].as<std::string>();
                 const std::string mime_type = r[2].as<std::string>();
                 const std::string expected_sha256 = r[3].as<std::string>();
@@ -903,6 +1566,148 @@ int main() {
             }
         }
     );
+
+    CROW_ROUTE(app, "/documents/<string>").methods(crow::HTTPMethod::PUT)(
+        [conn_str, master_key, vault_dir, jwt_secret](const crow::request& req, const std::string& doc_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (req.body.empty()) {
+                return crow::response(400, R"({"error":"El cuerpo del documento esta vacio"})");
+            }
+
+            const std::string& tenant_id = claims->tenant_id;
+            const std::string& actor_id = claims->user_id;
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
+
+                auto rows = tx.exec_params(
+                    "SELECT case_id::text, COALESCE(uploaded_by::text, ''), filename, mime_type "
+                    "FROM documents WHERE id = $1::uuid",
+                    doc_id
+                );
+                if (rows.empty()) {
+                    return crow::response(404, R"({"error":"Documento no encontrado"})");
+                }
+
+                const std::string case_id = rows[0][0].as<std::string>();
+                const std::string uploaded_by = rows[0][1].as<std::string>();
+                const std::string access = resolve_case_access(tx, case_id, actor_id);
+
+                const bool allowed = (access == "owner") ||
+                                     (can_write_case(access) && uploaded_by == actor_id);
+                if (!allowed) {
+                    return crow::response(403, R"({"error":"Solo podes editar archivos subidos por vos mismo o si sos propietario de la causa"})");
+                }
+
+                std::string filename = req.get_header_value("X-Filename");
+                if (filename.empty()) filename = rows[0][2].as<std::string>();
+
+                std::string mime_type = req.get_header_value("Content-Type");
+                if (mime_type.empty()) mime_type = rows[0][3].as<std::string>();
+
+                const std::string sha256_plain = boveda::crypto::sha256_hex(req.body);
+                const std::string aad = tenant_id + "|" + case_id;
+                const auto sealed = boveda::crypto::envelope_encrypt(master_key, req.body, aad);
+
+                tx.exec_params(
+                    "UPDATE documents SET "
+                    "  filename = $1, mime_type = $2, size_bytes = $3, sha256_plaintext = $4, "
+                    "  wrapped_dek = $5, dek_nonce = $6, dek_tag = $7, doc_nonce = $8, doc_tag = $9 "
+                    "WHERE id = $10::uuid",
+                    filename, mime_type, static_cast<long long>(req.body.size()), sha256_plain,
+                    sealed.wrapped_dek_hex, sealed.dek_nonce_hex, sealed.dek_tag_hex,
+                    sealed.doc_nonce_hex, sealed.doc_tag_hex, doc_id
+                );
+
+                const fs::path tenant_dir = vault_dir / tenant_id;
+                fs::create_directories(tenant_dir);
+                const fs::path blob_path = tenant_dir / (doc_id + ".enc");
+
+                std::ofstream out(blob_path, std::ios::binary | std::ios::trunc);
+                if (!out) {
+                    throw std::runtime_error("No se pudo actualizar el archivo cifrado en la boveda");
+                }
+                out.write(reinterpret_cast<const char*>(sealed.ciphertext.data()),
+                          static_cast<std::streamsize>(sealed.ciphertext.size()));
+                out.close();
+
+                append_audit_event(tx, tenant_id, actor_id, "document.updated", "document", doc_id);
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["id"] = doc_id;
+                res["filename"] = filename;
+                res["size_bytes"] = static_cast<long long>(req.body.size());
+                res["sha256"] = sha256_plain;
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/documents/<string>").methods(crow::HTTPMethod::DELETE)(
+        [conn_str, vault_dir, jwt_secret](const crow::request& req, const std::string& doc_id) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+
+            const std::string& tenant_id = claims->tenant_id;
+            const std::string& actor_id = claims->user_id;
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
+
+                auto rows = tx.exec_params(
+                    "SELECT case_id::text, COALESCE(uploaded_by::text, '') FROM documents WHERE id = $1::uuid",
+                    doc_id
+                );
+                if (rows.empty()) {
+                    return crow::response(404, R"({"error":"Documento no encontrado"})");
+                }
+
+                const std::string case_id = rows[0][0].as<std::string>();
+                const std::string uploaded_by = rows[0][1].as<std::string>();
+                const std::string access = resolve_case_access(tx, case_id, actor_id);
+
+                const bool allowed = (access == "owner") ||
+                                     (can_write_case(access) && uploaded_by == actor_id);
+                if (!allowed) {
+                    return crow::response(403, R"({"error":"Solo podes eliminar archivos subidos por vos mismo o si sos propietario de la causa"})");
+                }
+
+                tx.exec_params("DELETE FROM documents WHERE id = $1::uuid", doc_id);
+                append_audit_event(tx, tenant_id, actor_id, "document.deleted", "document", doc_id);
+                tx.commit();
+
+                std::error_code ec;
+                fs::remove(vault_dir / tenant_id / (doc_id + ".enc"), ec);
+
+                crow::json::wvalue res;
+                res["id"] = doc_id;
+                res["deleted"] = true;
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
+    // =========================================================================
+    // AUDITORIA SHA-256
+    // =========================================================================
 
     CROW_ROUTE(app, "/audit/verify").methods(crow::HTTPMethod::GET)(
         [conn_str, jwt_secret](const crow::request& req) {
@@ -985,6 +1790,10 @@ int main() {
         }
     );
 
+    // =========================================================================
+    // PLAZOS PROCESALES (FILTRADOS POR ETHICAL WALL)
+    // =========================================================================
+
     CROW_ROUTE(app, "/cases/<string>/deadlines").methods(crow::HTTPMethod::POST)(
         [conn_str, jwt_secret](const crow::request& req, const std::string& case_id) {
             const auto claims = require_auth(req, jwt_secret);
@@ -1005,9 +1814,9 @@ int main() {
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
-                auto case_check = tx.exec_params("SELECT 1 FROM cases WHERE id = $1::uuid", case_id);
-                if (case_check.empty()) {
-                    return crow::response(404, R"({"error":"Expediente no encontrado para este estudio"})");
+                const std::string access = resolve_case_access(tx, case_id, claims->user_id);
+                if (!can_write_case(access)) {
+                    return crow::response(403, R"({"error":"Solo propietarios, editores o modo emergencia pueden agendar plazos"})");
                 }
 
                 auto inserted = tx.exec_params1(
@@ -1047,12 +1856,14 @@ int main() {
             pqxx::work tx(conn);
             tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
-            auto rows = tx.exec(
+            auto rows = tx.exec_params(
                 "SELECT d.id::text, d.case_id::text, c.title, d.title, d.due_at::text, d.status, "
-                "       COALESCE(d.notified_at::text, '') "
+                "       COALESCE(d.notified_at::text, ''), resolve_case_access(d.case_id, $1::uuid) AS access_level "
                 "FROM deadlines d "
                 "JOIN cases c ON c.id = d.case_id "
-                "ORDER BY d.due_at ASC"
+                "WHERE resolve_case_access(d.case_id, $1::uuid) <> 'none' "
+                "ORDER BY d.due_at ASC",
+                claims->user_id
             );
             tx.commit();
 
@@ -1067,6 +1878,7 @@ int main() {
                 item["due_at"] = r[4].as<std::string>();
                 item["status"] = r[5].as<std::string>();
                 item["notified_at"] = r[6].as<std::string>();
+                item["access_level"] = r[7].as<std::string>();
                 items.push_back(std::move(item));
             }
 
@@ -1093,16 +1905,23 @@ int main() {
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
-                auto updated = tx.exec_params(
-                    "UPDATE deadlines SET status = 'completed' "
-                    "WHERE id = $1::uuid AND status = 'pending' "
-                    "RETURNING id::text",
+                auto dl_rows = tx.exec_params(
+                    "SELECT case_id::text FROM deadlines WHERE id = $1::uuid AND status = 'pending'",
                     deadline_id
                 );
-
-                if (updated.empty()) {
+                if (dl_rows.empty()) {
                     return crow::response(404, R"({"error":"Plazo no encontrado o ya completado"})");
                 }
+
+                const std::string access = resolve_case_access(tx, dl_rows[0][0].as<std::string>(), claims->user_id);
+                if (!can_write_case(access)) {
+                    return crow::response(403, R"({"error":"No tenes permiso para modificar plazos de este expediente"})");
+                }
+
+                tx.exec_params(
+                    "UPDATE deadlines SET status = 'completed' WHERE id = $1::uuid",
+                    deadline_id
+                );
 
                 append_audit_event(tx, claims->tenant_id, claims->user_id, "deadline.completed", "deadline", deadline_id);
                 tx.commit();
@@ -1143,13 +1962,14 @@ int main() {
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto rows = tx.exec_params(
-                    "SELECT d.id::text, d.title, d.due_at::text, c.title, COALESCE(u.email, '') "
+                    "SELECT d.id::text, d.title, d.due_at::text, c.title, COALESCE(u.email, o.email, '') "
                     "FROM deadlines d "
                     "JOIN cases c ON c.id = d.case_id "
                     "LEFT JOIN users u ON u.id = d.created_by "
+                    "LEFT JOIN users o ON o.id = c.owner_id "
                     "WHERE d.status = 'pending' "
                     "  AND d.notified_at IS NULL "
-                    "  AND d.due_at <= now() + make_interval(hours => $1) "
+                    "  AND d.due_at <= now() + make_interval(hours => $1::int) "
                     "ORDER BY d.due_at ASC",
                     hours
                 );
@@ -1183,7 +2003,7 @@ int main() {
         }
     );
 
-    std::cout << "Servidor escuchando en http://127.0.0.1:8080\n";
+    std::cout << "Lacre backend escuchando en http://127.0.0.1:8080\n";
     app.port(8080).multithreaded().run();
 
     stop_worker.store(true);
