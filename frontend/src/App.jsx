@@ -1,117 +1,208 @@
-import { useEffect, useState } from 'react';
-import {
-  ShieldCheck,
-  ShieldAlert,
-  FolderLock,
-  CalendarClock,
-  FileText,
-  Upload,
-  Download,
-  Plus,
-  LogOut,
-  Lock,
-  X,
-  CheckCircle2,
-  Clock,
-  Send,
-  RefreshCw,
-  Users,
-  Mail,
-} from 'lucide-react';
-import { api } from './api';
+import { useCallback, useEffect, useState } from "react";
+
+const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8080";
+
+function formatDateTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("es-AR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatBytes(bytes) {
+  if (bytes == null) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export default function App() {
-  const [session, setSession] = useState(() => {
-    const saved = localStorage.getItem('boveda_session');
-    return saved ? JSON.parse(saved) : null;
-  });
+  const [token, setToken] = useState(() => localStorage.getItem("lacre_token") || "");
+  const [role, setRole] = useState(() => localStorage.getItem("lacre_role") || "");
+  const [userEmail, setUserEmail] = useState(() => localStorage.getItem("lacre_email") || "");
 
-  // Navegación: 'cases' | 'deadlines' | 'audit' | 'team'
-  const [activeTab, setActiveTab] = useState('cases');
-
-  // Auth (Login / Activación por invitación)
+  // Invitación por ?invite=TOKEN
   const [inviteToken, setInviteToken] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get('invite') || '';
+    return params.get("invite") || "";
   });
-  const [email, setEmail] = useState('abogado@norte.com');
-  const [password, setPassword] = useState('');
-  const [authError, setAuthError] = useState('');
-  const [authSuccess, setAuthSuccess] = useState('');
+
+  // Login / activación
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [authNotice, setAuthNotice] = useState("");
+
+  // Navegación y mensajes del dashboard
+  const [activeTab, setActiveTab] = useState("cases");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [successMsg, setSuccessMsg] = useState("");
 
   // Expedientes y documentos
   const [cases, setCases] = useState([]);
   const [selectedCase, setSelectedCase] = useState(null);
   const [documents, setDocuments] = useState([]);
-  const [loadingDocs, setLoadingDocs] = useState(false);
-  const [statusMsg, setStatusMsg] = useState(null);
-
-  // Modal nuevo expediente
-  const [showNewCase, setShowNewCase] = useState(false);
-  const [newTitle, setNewTitle] = useState('');
-  const [newRef, setNewRef] = useState('');
+  const [newCaseTitle, setNewCaseTitle] = useState("");
+  const [newCaseRef, setNewCaseRef] = useState("");
+  const [uploading, setUploading] = useState(false);
 
   // Plazos procesales
   const [deadlines, setDeadlines] = useState([]);
-  const [showNewDeadline, setShowNewDeadline] = useState(false);
-  const [dlCaseId, setDlCaseId] = useState('');
-  const [dlTitle, setDlTitle] = useState('');
-  const [dlDueAt, setDlDueAt] = useState('');
+  const [dlCaseId, setDlCaseId] = useState("");
+  const [dlTitle, setDlTitle] = useState("");
+  const [dlDueAt, setDlDueAt] = useState("");
   const [dispatching, setDispatching] = useState(false);
 
   // Auditoría SHA-256
   const [auditResult, setAuditResult] = useState(null);
   const [auditLoading, setAuditLoading] = useState(false);
 
-  // Equipo / Invitaciones (solo admin)
+  // Equipo e invitaciones
   const [invitations, setInvitations] = useState([]);
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [inviteRole, setInviteRole] = useState('lawyer');
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState("lawyer");
   const [inviting, setInviting] = useState(false);
 
-  const handleLogout = (reason = '') => {
-    localStorage.removeItem('boveda_session');
-    setSession(null);
+  const clearFeedback = () => {
+    setErrorMsg("");
+    setSuccessMsg("");
+  };
+
+  const handleLogout = useCallback((reason = "") => {
+    localStorage.removeItem("lacre_token");
+    localStorage.removeItem("lacre_role");
+    localStorage.removeItem("lacre_email");
+    setToken("");
+    setRole("");
+    setUserEmail("");
     setCases([]);
     setSelectedCase(null);
     setDocuments([]);
     setDeadlines([]);
     setAuditResult(null);
     setInvitations([]);
-    setActiveTab('cases');
-    setStatusMsg('');
     if (reason) setAuthError(reason);
-  };
+  }, []);
 
-  const handleAuthError = (err) => {
-  if (err.status === 401 || err.message?.includes('Token')) {
-    handleLogout('Tu sesión expiró. Volvé a iniciar sesión.');
-  } else {
-    setStatusMsg({ type: 'error', text: err.message });
-  }
-};
+  const authFetch = useCallback(
+    async (path, options = {}) => {
+      const headers = { ...(options.headers || {}) };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+      if (res.status === 401) {
+        handleLogout("Tu sesión expiró. Ingresá nuevamente para continuar.");
+        throw new Error("Sesión expirada");
+      }
+      return res;
+    },
+    [token, handleLogout]
+  );
 
-  const handleAuthSubmit = async (e) => {
+  // --- Cargas de datos ---
+  const loadCases = useCallback(async () => {
+    try {
+      const res = await authFetch("/cases");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudieron cargar los expedientes");
+      const list = data.cases || [];
+      setCases(list);
+      setSelectedCase((prev) => {
+        if (!prev && list.length > 0) return list[0];
+        if (prev) return list.find((c) => c.id === prev.id) || list[0] || null;
+        return null;
+      });
+      setDlCaseId((prev) => prev || (list[0]?.id ?? ""));
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  }, [authFetch]);
+
+  const loadDocuments = useCallback(
+    async (caseId) => {
+      if (!caseId) {
+        setDocuments([]);
+        return;
+      }
+      try {
+        const res = await authFetch(`/cases/${caseId}/documents`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "No se pudieron cargar los documentos");
+        setDocuments(data.documents || []);
+      } catch (err) {
+        if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+      }
+    },
+    [authFetch]
+  );
+
+  const loadDeadlines = useCallback(async () => {
+    try {
+      const res = await authFetch("/deadlines");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudieron cargar los plazos");
+      setDeadlines(data.deadlines || []);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  }, [authFetch]);
+
+  const loadInvitations = useCallback(async () => {
+    if (role !== "admin") return;
+    try {
+      const res = await authFetch("/team/invitations");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudieron cargar las invitaciones");
+      setInvitations(data.invitations || []);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  }, [authFetch, role]);
+
+  useEffect(() => {
+    if (!token) return;
+    loadCases();
+    loadDeadlines();
+    if (role === "admin") loadInvitations();
+  }, [token, role, loadCases, loadDeadlines, loadInvitations]);
+
+  useEffect(() => {
+    if (token && selectedCase?.id) {
+      loadDocuments(selectedCase.id);
+    } else {
+      setDocuments([]);
+    }
+  }, [token, selectedCase, loadDocuments]);
+
+  // --- Handlers de autenticación ---
+  const handleLogin = async (e) => {
     e.preventDefault();
-    setAuthError('');
-    setAuthSuccess('');
+    setAuthError("");
+    setAuthNotice("");
     setAuthLoading(true);
     try {
-      if (inviteToken) {
-        const res = await api.acceptInvite({ token: inviteToken, password });
-        window.history.replaceState({}, '', '/');
-        setInviteToken('');
-        setEmail(res.email || '');
-        setPassword('');
-        setAuthSuccess('Cuenta institucional activada. Ya podés iniciar sesión.');
-      } else {
-        const data = await api.login(email, password);
-        const nextSession = { token: data.token, role: data.role, email };
-        localStorage.setItem('boveda_session', JSON.stringify(nextSession));
-        setSession(nextSession);
-        setPassword('');
-      }
+      const res = await fetch(`${API_BASE}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Credenciales inválidas");
+
+      localStorage.setItem("lacre_token", data.token);
+      localStorage.setItem("lacre_role", data.role || "lawyer");
+      localStorage.setItem("lacre_email", email.trim());
+      setToken(data.token);
+      setRole(data.role || "lawyer");
+      setUserEmail(email.trim());
+      setPassword("");
     } catch (err) {
       setAuthError(err.message);
     } finally {
@@ -119,583 +210,770 @@ export default function App() {
     }
   };
 
-  const loadCases = async () => {
-    if (!session) return;
-    try {
-      const data = await api.getCases(session.token);
-      const list = data.cases || [];
-      setCases(list);
-      if (list.length > 0 && !dlCaseId) {
-        setDlCaseId(list[0].id);
-      }
-    } catch (err) {
-      handleAuthError(err);
+  const handleAcceptInvite = async (e) => {
+    e.preventDefault();
+    setAuthError("");
+    setAuthNotice("");
+    if (password.length < 10) {
+      setAuthError("La contraseña debe tener al menos 10 caracteres.");
+      return;
     }
-  };
+    if (password !== confirmPassword) {
+      setAuthError("Las contraseñas no coinciden.");
+      return;
+    }
 
-  const loadDocuments = async (caseItem) => {
-    setSelectedCase(caseItem);
-    setLoadingDocs(true);
+    setAuthLoading(true);
     try {
-      const data = await api.getDocuments(session.token, caseItem.id);
-      setDocuments(data.documents || []);
+      const res = await fetch(`${API_BASE}/auth/accept-invite`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: inviteToken, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo activar la invitación");
+
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setInviteToken("");
+      setEmail(data.email || "");
+      setPassword("");
+      setConfirmPassword("");
+      setAuthNotice(`Cuenta activada para ${data.email}. Ya podés ingresar con tu contraseña.`);
     } catch (err) {
-      handleAuthError(err);
+      setAuthError(err.message);
     } finally {
-      setLoadingDocs(false);
+      setAuthLoading(false);
     }
   };
 
-  const loadDeadlines = async () => {
-    if (!session) return;
-    try {
-      const data = await api.getDeadlines(session.token);
-      setDeadlines(data.deadlines || []);
-    } catch (err) {
-      handleAuthError(err);
-    }
-  };
-
-  const runAuditVerify = async () => {
-    if (!session || session.role !== 'admin') return;
-    setAuditLoading(true);
-    try {
-      const data = await api.verifyAudit(session.token);
-      setAuditResult(data);
-    } catch (err) {
-      handleAuthError(err);
-    } finally {
-      setAuditLoading(false);
-    }
-  };
-
-  const loadInvitations = async () => {
-    if (!session || session.role !== 'admin') return;
-    try {
-      const data = await api.getInvitations(session.token);
-      setInvitations(data.invitations || []);
-    } catch (err) {
-      handleAuthError(err);
-    }
-  };
-
-  useEffect(() => {
-    if (!session) return;
-    loadCases();
-    loadDeadlines();
-  }, [session]);
-
-  useEffect(() => {
-    if (!session || session.role !== 'admin') return;
-    if (activeTab === 'audit') runAuditVerify();
-    if (activeTab === 'team') loadInvitations();
-  }, [activeTab]);
-
+  // --- Handlers del dashboard ---
   const handleCreateCase = async (e) => {
     e.preventDefault();
+    clearFeedback();
+    if (!newCaseTitle.trim()) return;
     try {
-      await api.createCase(session.token, { title: newTitle, reference_code: newRef });
-      setNewTitle('');
-      setNewRef('');
-      setShowNewCase(false);
-      setStatusMsg('Expediente creado y registrado en auditoría.');
+      const res = await authFetch("/cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: newCaseTitle.trim(),
+          reference_code: newCaseRef.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error al crear expediente");
+      setNewCaseTitle("");
+      setNewCaseRef("");
+      setSuccessMsg(`Expediente "${data.title}" creado y registrado en auditoría.`);
       await loadCases();
     } catch (err) {
-      handleAuthError(err);
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
   };
 
-  const handleFileUpload = async (e) => {
+  const handleUploadDocument = async (e) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file || !selectedCase) return;
-    setStatusMsg('Cifrando con AES-256-GCM y subiendo...');
+    clearFeedback();
+    setUploading(true);
     try {
-      await api.uploadDocument(session.token, selectedCase.id, file);
-      setStatusMsg(`"${file.name}" cifrado y almacenado en bóveda.`);
-      await loadDocuments(selectedCase);
+      const res = await authFetch(`/cases/${selectedCase.id}/documents`, {
+        method: "POST",
+        headers: {
+          "X-Filename": file.name,
+          "Content-Type": file.type || "application/octet-stream",
+        },
+        body: file,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error al cifrar y subir documento");
+      setSuccessMsg(`"${data.filename}" cifrado con AES-256-GCM y guardado en la bóveda.`);
+      await loadDocuments(selectedCase.id);
     } catch (err) {
-      handleAuthError(err);
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     } finally {
-      e.target.value = '';
+      setUploading(false);
+    }
+  };
+
+  const handleDownloadDocument = async (doc) => {
+    clearFeedback();
+    try {
+      const res = await authFetch(`/documents/${doc.id}`);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "No se pudo descargar el documento");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = doc.filename || "documento";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
   };
 
   const handleCreateDeadline = async (e) => {
     e.preventDefault();
-    if (!dlCaseId || !dlDueAt) return;
+    clearFeedback();
+    if (!dlCaseId || !dlTitle.trim() || !dlDueAt) return;
     try {
       const isoDate = new Date(dlDueAt).toISOString();
-      await api.createDeadline(session.token, dlCaseId, { title: dlTitle, due_at: isoDate });
-      setDlTitle('');
-      setDlDueAt('');
-      setShowNewDeadline(false);
-      setStatusMsg('Plazo procesal registrado.');
+      const res = await authFetch(`/cases/${dlCaseId}/deadlines`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: dlTitle.trim(), due_at: isoDate }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error al crear plazo");
+      setDlTitle("");
+      setDlDueAt("");
+      setSuccessMsg(`Plazo "${data.title}" agendado.`);
       await loadDeadlines();
     } catch (err) {
-      handleAuthError(err);
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
   };
 
-  const handleCompleteDeadline = async (deadlineId) => {
+  const handleCompleteDeadline = async (id) => {
+    clearFeedback();
     try {
-      await api.completeDeadline(session.token, deadlineId);
-      setStatusMsg('Plazo marcado como cumplido.');
+      const res = await authFetch(`/deadlines/${id}/complete`, { method: "PATCH" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo marcar como cumplido");
+      setSuccessMsg("Plazo marcado como cumplido.");
       await loadDeadlines();
     } catch (err) {
-      handleAuthError(err);
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
   };
 
   const handleDispatchAlerts = async () => {
+    clearFeedback();
     setDispatching(true);
     try {
-      const res = await api.dispatchAlerts(session.token, 48);
-      setStatusMsg(
-        `Alertas procesadas (ventana ${res.window_hours}h): ${res.alerts_sent} correo(s) enviados a Mailpit.`
+      const res = await authFetch("/deadlines/dispatch-alerts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hours: 48 }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error al despachar alertas");
+      setSuccessMsg(
+        `Despacho manual completado: ${data.alerts_sent} alerta(s) enviadas en la ventana de ${data.window_hours} horas.`
       );
       await loadDeadlines();
     } catch (err) {
-      handleAuthError(err);
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     } finally {
       setDispatching(false);
     }
   };
 
-  const handleCreateInvitation = async (e) => {
+  const handleVerifyAudit = async () => {
+    clearFeedback();
+    setAuditLoading(true);
+    try {
+      const res = await authFetch("/audit/verify");
+      const data = await res.json();
+      if (res.status === 200 || res.status === 409) {
+        setAuditResult({ status: res.status, ...data });
+      } else {
+        throw new Error(data.error || "Error al verificar la cadena de auditoría");
+      }
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  const handleSendInvite = async (e) => {
     e.preventDefault();
+    clearFeedback();
+    if (!inviteEmail.trim()) return;
     setInviting(true);
     try {
-      await api.createInvitation(session.token, { email: inviteEmail, role: inviteRole });
-      setStatusMsg(`Invitación enviada a ${inviteEmail} (revisá Mailpit en :8025).`);
-      setInviteEmail('');
+      const res = await authFetch("/team/invitations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: inviteEmail.trim(), role: inviteRole }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo enviar la invitación");
+      setInviteEmail("");
+      setSuccessMsg(`Invitación enviada a ${data.email} (rol ${data.role}).`);
       await loadInvitations();
     } catch (err) {
-      handleAuthError(err);
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     } finally {
       setInviting(false);
     }
   };
 
-  // --- VISTA DE ACCESO (Login / Activación por invitación) ---
-  if (!session) {
-    return (
-      <div className="min-h-screen bg-[#0B0D10] flex items-center justify-center p-6 relative overflow-hidden">
-        <div className="absolute -top-32 -left-32 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
-        <div className="absolute -bottom-32 -right-32 w-96 h-96 bg-slate-400/10 rounded-full blur-3xl pointer-events-none" />
+  // ============================================================================
+  // PANTALLA DE ACCESO / ACTIVACIÓN (Glassmorphism Oliva + Dorado Apagado)
+  // ============================================================================
+  if (!token) {
+    const isInviteMode = Boolean(inviteToken);
 
-        <div className="w-full max-w-md bg-white/[0.04] backdrop-blur-xl border border-white/10 rounded-2xl p-8 shadow-2xl">
-          <div className="flex items-center gap-3 mb-6">
-            <div className="w-10 h-10 rounded-xl bg-white text-[#0B0D10] flex items-center justify-center">
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-white font-semibold tracking-tight text-lg">Bóveda Legal</h1>
-              <p className="text-xs text-zinc-400 font-mono">
-                {inviteToken ? 'ACTIVACIÓN DE INVITACIÓN' : 'AES-256-GCM · RLS · SHA-256'}
-              </p>
-            </div>
+    return (
+      <div className="relative min-h-screen overflow-hidden bg-[#111513] text-[#F7F6F2] flex items-center justify-center p-6">
+        {/* Halos ambientales detrás del vidrio */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-48 -left-40 h-[62rem] w-[62rem] rounded-full lacre-glow-olive animate-lacre-olive"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -bottom-52 -right-40 h-[62rem] w-[62rem] rounded-full lacre-glow-gold animate-lacre-gold"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-20 lacre-noise"
+        />
+
+        <div className="relative z-10 w-full max-w-md rounded-2xl border border-[#C2A66B]/25 bg-[#161B18]/75 backdrop-blur-xl shadow-2xl p-8 sm:p-10">
+          <div className="mb-8">
+            <p className="text-xs uppercase tracking-[0.22em] text-[#C2A66B] font-medium">
+              Bóveda Documental Jurídica
+            </p>
+            <h1 className="font-editorial text-5xl font-medium tracking-tight text-[#F7F6F2] mt-2">
+              Lacre
+            </h1>
+            <div className="mt-4 h-px w-16 bg-gradient-to-r from-[#C2A66B]/70 to-transparent" />
+            <p className="mt-4 text-[15px] text-[#C9CFC7]">
+              {isInviteMode
+                ? "Definí tu contraseña personal para activar el acceso institucional al estudio."
+                : "Ingresá con tu correo institucional para acceder a expedientes y documentos cifrados."}
+            </p>
           </div>
 
-          <form onSubmit={handleAuthSubmit} className="space-y-4">
-            {!inviteToken && (
+          {authError && (
+            <div className="mb-6 rounded-xl border border-[#B8505C]/45 bg-[#7D222D]/25 px-4 py-3 text-[15px] text-[#F5C6CB]">
+              {authError}
+            </div>
+          )}
+
+          {authNotice && (
+            <div className="mb-6 rounded-xl border border-[#7E9972]/40 bg-[#3E5236]/30 px-4 py-3 text-[15px] text-[#DCE6D8]">
+              {authNotice}
+            </div>
+          )}
+
+          {isInviteMode ? (
+            <form onSubmit={handleAcceptInvite} className="space-y-5">
               <div>
-                <label className="block text-xs uppercase tracking-wider text-zinc-400 mb-1.5">
-                  Correo institucional
+                <label className="block text-sm font-medium text-[#DDE2DC] mb-2">
+                  Nueva contraseña (mínimo 10 caracteres)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full rounded-xl border border-white/15 bg-[#0E1210]/80 px-4 py-3 text-base text-[#F7F6F2] placeholder-[#7C857D] focus:border-[#B89B5E] focus:outline-none focus:ring-2 focus:ring-[#B89B5E]/30"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-[#DDE2DC] mb-2">
+                  Confirmar contraseña
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full rounded-xl border border-white/15 bg-[#0E1210]/80 px-4 py-3 text-base text-[#F7F6F2] placeholder-[#7C857D] focus:border-[#B89B5E] focus:outline-none focus:ring-2 focus:ring-[#B89B5E]/30"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] font-medium text-base py-3.5 transition-colors cursor-pointer"
+              >
+                {authLoading ? "Activando cuenta..." : "Activar cuenta en Lacre"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  window.history.replaceState({}, document.title, window.location.pathname);
+                  setInviteToken("");
+                  setAuthError("");
+                }}
+                className="w-full text-sm text-[#C2A66B] hover:text-[#D8BF87] py-1 cursor-pointer"
+              >
+                Volver al inicio de sesión
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="space-y-5">
+              <div>
+                <label className="block text-sm font-medium text-[#DDE2DC] mb-2">
+                  Correo electrónico institucional
                 </label>
                 <input
                   type="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className="w-full bg-white/5 border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-white/30"
+                  placeholder="nombre@estudio.com"
+                  className="w-full rounded-xl border border-white/15 bg-[#0E1210]/80 px-4 py-3 text-base text-[#F7F6F2] placeholder-[#7C857D] focus:border-[#B89B5E] focus:outline-none focus:ring-2 focus:ring-[#B89B5E]/30"
                 />
               </div>
-            )}
 
-            <div>
-              <label className="block text-xs uppercase tracking-wider text-zinc-400 mb-1.5">
-                {inviteToken ? 'Definí tu contraseña (mín. 10 caracteres)' : 'Contraseña'}
-              </label>
-              <input
-                type="password"
-                required
-                minLength={inviteToken ? 10 : undefined}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full bg-white/5 border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-white/30"
-              />
-            </div>
+              <div>
+                <label className="block text-sm font-medium text-[#DDE2DC] mb-2">
+                  Contraseña
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full rounded-xl border border-white/15 bg-[#0E1210]/80 px-4 py-3 text-base text-[#F7F6F2] placeholder-[#7C857D] focus:border-[#B89B5E] focus:outline-none focus:ring-2 focus:ring-[#B89B5E]/30"
+                />
+              </div>
 
-            {authError && (
-              <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
-                {authError}
-              </p>
-            )}
-            {authSuccess && (
-              <p className="text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded-lg px-3 py-2">
-                {authSuccess}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={authLoading}
-              className="w-full bg-white text-[#0B0D10] font-medium text-sm py-2.5 rounded-lg hover:bg-zinc-200 transition disabled:opacity-50 cursor-pointer"
-            >
-              {authLoading
-                ? 'Procesando...'
-                : inviteToken
-                ? 'Activar cuenta institucional'
-                : 'Ingresar a la bóveda'}
-            </button>
-
-            {inviteToken && (
               <button
-                type="button"
-                onClick={() => {
-                  window.history.replaceState({}, '', '/');
-                  setInviteToken('');
-                  setAuthError('');
-                }}
-                className="w-full text-xs text-zinc-400 hover:text-white pt-1 cursor-pointer"
+                type="submit"
+                disabled={authLoading}
+                className="w-full rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] font-medium text-base py-3.5 transition-colors cursor-pointer"
               >
-                Cancelar y volver al inicio de sesión
+                {authLoading ? "Verificando credenciales..." : "Ingresar a la bóveda"}
               </button>
-            )}
-          </form>
+            </form>
+          )}
+
+          <p className="mt-7 text-xs text-[#8D968E] text-center">
+            Cifrado AES-256-GCM · Aislamiento por estudio · Auditoría SHA-256
+          </p>
         </div>
       </div>
     );
   }
 
-  const pendingDeadlinesCount = deadlines.filter((d) => d.status === 'pending').length;
+  // ============================================================================
+  // PANEL PRINCIPAL (Marfil Papel + Carbón Bosque + Oliva + Bordó Lacre)
+  // ============================================================================
+  const navItems = [
+    { id: "cases", label: "Expedientes y documentos" },
+    { id: "deadlines", label: "Plazos procesales" },
+    ...(role === "admin"
+      ? [
+          { id: "audit", label: "Auditoría SHA-256" },
+          { id: "team", label: "Equipo e invitaciones" },
+        ]
+      : []),
+  ];
 
-  // --- LAYOUT PRINCIPAL ---
   return (
-    <div className="min-h-screen flex bg-[#F8F9FA]">
+    <div className="min-h-screen flex flex-col md:flex-row bg-[#F7F6F2] text-[#1C1E1C]">
       {/* Sidebar */}
-      <aside className="w-64 bg-[#0B0D10] text-zinc-300 flex flex-col justify-between p-6 shrink-0">
-        <div>
-          <div className="flex items-center gap-3 mb-10">
-            <div className="w-8 h-8 rounded-lg bg-white text-[#0B0D10] flex items-center justify-center">
-              <ShieldCheck className="w-4 h-4" />
-            </div>
-            <span className="text-white font-semibold tracking-tight">Bóveda Legal</span>
+      <aside className="w-full md:w-72 shrink-0 bg-[#121614] text-[#F7F6F2] flex flex-col justify-between border-b md:border-b-0 md:border-r border-white/10">
+        <div className="p-6">
+          <div className="pb-6 border-b border-white/10">
+            <p className="text-[11px] uppercase tracking-[0.22em] text-[#C2A66B]">
+              Bóveda Jurídica
+            </p>
+            <h1 className="font-editorial text-4xl font-medium tracking-tight text-[#F7F6F2] mt-1">
+              Lacre
+            </h1>
           </div>
 
-          <nav className="space-y-1.5 text-sm">
-            <button
-              onClick={() => setActiveTab('cases')}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition cursor-pointer ${
-                activeTab === 'cases'
-                  ? 'bg-white/10 text-white font-medium'
-                  : 'text-zinc-400 hover:text-white hover:bg-white/5'
-              }`}
-            >
-              <FolderLock className="w-4 h-4" />
-              Expedientes
-            </button>
+          <div className="mt-5 mb-6 rounded-xl bg-white/[0.04] border border-white/10 p-3.5">
+            <p className="text-sm font-medium text-[#F7F6F2] truncate" title={userEmail}>
+              {userEmail || "Sesión activa"}
+            </p>
+            <span className="mt-1.5 inline-block rounded-md border border-[#C2A66B]/35 bg-[#C2A66B]/10 px-2.5 py-0.5 text-xs font-medium text-[#D8BF87]">
+              {role === "admin" ? "Administrador del estudio" : "Abogado"}
+            </span>
+          </div>
 
-            <button
-              onClick={() => setActiveTab('deadlines')}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition cursor-pointer ${
-                activeTab === 'deadlines'
-                  ? 'bg-white/10 text-white font-medium'
-                  : 'text-zinc-400 hover:text-white hover:bg-white/5'
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                <CalendarClock className="w-4 h-4" />
-                Plazos procesales
-              </span>
-              {pendingDeadlinesCount > 0 && (
-                <span className="text-[11px] font-mono bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded">
-                  {pendingDeadlinesCount}
-                </span>
-              )}
-            </button>
-
-            {session.role === 'admin' && (
-              <>
+          <nav className="space-y-1.5">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
                 <button
-                  onClick={() => setActiveTab('audit')}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition cursor-pointer ${
-                    activeTab === 'audit'
-                      ? 'bg-white/10 text-white font-medium'
-                      : 'text-zinc-400 hover:text-white hover:bg-white/5'
+                  key={item.id}
+                  onClick={() => {
+                    clearFeedback();
+                    setActiveTab(item.id);
+                  }}
+                  className={`w-full text-left rounded-xl px-4 py-3 text-[15px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[#3E5236] text-[#F7F6F2] border border-[#5B7550]/60"
+                      : "text-[#C9CFC7] hover:bg-white/[0.06] hover:text-[#F7F6F2] border border-transparent"
                   }`}
                 >
-                  <ShieldCheck className="w-4 h-4" />
-                  Auditoría SHA-256
+                  {item.label}
                 </button>
-
-                <button
-                  onClick={() => setActiveTab('team')}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition cursor-pointer ${
-                    activeTab === 'team'
-                      ? 'bg-white/10 text-white font-medium'
-                      : 'text-zinc-400 hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  <Users className="w-4 h-4" />
-                  Equipo
-                </button>
-              </>
-            )}
+              );
+            })}
           </nav>
         </div>
 
-        <div className="pt-6 border-t border-white/10">
-          <p className="text-xs text-white truncate">{session.email}</p>
-          <p className="text-[11px] font-mono uppercase tracking-wider text-emerald-400 mt-0.5 mb-4">
-            rol: {session.role}
-          </p>
+        <div className="p-6 border-t border-white/10">
           <button
             onClick={() => handleLogout()}
-            className="w-full flex items-center justify-center gap-2 text-xs font-medium text-zinc-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 py-2 rounded-lg transition cursor-pointer"
+            className="w-full rounded-xl border border-white/15 bg-transparent hover:bg-[#7D222D]/25 hover:border-[#B8505C]/40 px-4 py-2.5 text-[15px] font-medium text-[#E6EAE4] transition-colors cursor-pointer"
           >
-            <LogOut className="w-3.5 h-3.5" />
             Cerrar sesión
           </button>
         </div>
       </aside>
 
-      {/* Contenido principal (ancho completo ajustado) */}
-      <main className="flex-1 min-w-0 px-8 py-8 lg:px-12 lg:py-10">
-        <div className="w-full max-w-[1600px] mx-auto">
-          {/* Barra superior de sesión */}
-          <div className="flex items-center justify-between mb-6 text-xs text-zinc-500">
-            <span className="font-mono uppercase tracking-widest">
-              Espacio aislado por PostgreSQL RLS
-            </span>
-            <div className="flex items-center gap-3">
-              <span className="font-mono text-zinc-600">{session.email}</span>
-              <button
-                onClick={() => handleLogout()}
-                className="flex items-center gap-1.5 border border-zinc-200 bg-white hover:border-zinc-400 text-zinc-700 px-3 py-1.5 rounded-lg transition cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Salir
-              </button>
-            </div>
-          </div>
-
-          {statusMsg && (
-            <div
-              className={`mb-6 flex items-center justify-between text-xs font-mono border px-4 py-3 rounded-lg ${
-                statusMsg.type === 'error'
-                  ? 'bg-red-50 border-red-200 text-red-700'
-                  : statusMsg.type === 'success'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                  : 'bg-white border-zinc-200 text-zinc-700'
-              }`}
+      {/* Contenido principal */}
+      <main className="flex-1 p-6 sm:p-10 max-w-6xl w-full mx-auto">
+        {errorMsg && (
+          <div className="mb-6 flex items-start justify-between gap-4 rounded-xl border border-[#E3C1C6] bg-[#F9ECEE] px-5 py-4 text-[15px] text-[#7D222D]">
+            <span>{errorMsg}</span>
+            <button
+              onClick={() => setErrorMsg("")}
+              className="text-sm font-semibold underline shrink-0 cursor-pointer"
             >
-              <span className="flex items-center gap-2">
-                {statusMsg.type === 'error' && <ShieldAlert className="w-4 h-4 shrink-0 text-red-600" />}
-                {statusMsg.type === 'success' && <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />}
-                {typeof statusMsg === 'string' ? statusMsg : statusMsg.text}
-              </span>
-              <button
-                onClick={() => setStatusMsg(null)}
-                className="opacity-60 hover:opacity-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              Ocultar
+            </button>
+          </div>
+        )}
+
+        {successMsg && (
+          <div className="mb-6 flex items-start justify-between gap-4 rounded-xl border border-[#C8D4C2] bg-[#EEF2EB] px-5 py-4 text-[15px] text-[#3E5236]">
+            <span>{successMsg}</span>
+            <button
+              onClick={() => setSuccessMsg("")}
+              className="text-sm font-semibold underline shrink-0 cursor-pointer"
+            >
+              Ocultar
+            </button>
+          </div>
+        )}
+
+        {/* ==================== TAB: EXPEDIENTES ==================== */}
+        {activeTab === "cases" && (
+          <div className="space-y-8">
+            <div>
+              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+                Expedientes y documentos
+              </h2>
+              <p className="mt-1.5 text-[15px] text-[#565C55]">
+                Todos los archivos se cifran individualmente con AES-256-GCM antes de escribirse en disco.
+              </p>
             </div>
-          )}
 
-          {/* ==================== TAB 1: EXPEDIENTES ==================== */}
-          {activeTab === 'cases' && (
-            <>
-              <header className="flex items-end justify-between pb-6 mb-8 border-b border-zinc-200">
-                <h2 className="text-3xl font-semibold tracking-tight text-zinc-900">Expedientes</h2>
+            {/* Nuevo expediente */}
+            <form
+              onSubmit={handleCreateCase}
+              className="rounded-2xl border border-[#E4E1D8] bg-white p-6 shadow-xs"
+            >
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Abrir nuevo expediente
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Carátula o título de la causa
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newCaseTitle}
+                    onChange={(e) => setNewCaseTitle(e.target.value)}
+                    placeholder="Ej. Pérez c/ Constructora del Norte s/ Daños"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Código de referencia (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newCaseRef}
+                    onChange={(e) => setNewCaseRef(e.target.value)}
+                    placeholder="Ej. EXP-2026-410"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base font-code text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+              </div>
+              <div className="mt-4">
                 <button
-                  onClick={() => setShowNewCase(true)}
-                  className="flex items-center gap-2 bg-[#0B0D10] text-white text-sm font-medium px-4 py-2.5 rounded-lg hover:bg-zinc-800 transition cursor-pointer"
+                  type="submit"
+                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                 >
-                  <Plus className="w-4 h-4" />
-                  Nuevo expediente
+                  Crear expediente
                 </button>
-              </header>
+              </div>
+            </form>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-                <section className="lg:col-span-5 space-y-3">
-                  {cases.map((c) => {
-                    const active = selectedCase?.id === c.id;
-                    return (
-                      <button
-                        key={c.id}
-                        onClick={() => loadDocuments(c)}
-                        className={`w-full text-left p-5 rounded-xl border transition cursor-pointer ${
-                          active
-                            ? 'bg-white border-zinc-900 shadow-sm'
-                            : 'bg-white border-zinc-200 hover:border-zinc-400'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-mono text-zinc-500">
-                            {c.reference_code || 'SIN-REF'}
-                          </span>
-                          <span className="text-[11px] font-mono text-zinc-400">
-                            {c.created_at.slice(0, 10)}
-                          </span>
-                        </div>
-                        <p className="font-medium text-zinc-900">{c.title}</p>
-                        <p className="text-[11px] font-mono text-zinc-400 mt-2 truncate">{c.id}</p>
-                      </button>
-                    );
-                  })}
-                </section>
+            {/* Listado + documentos */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <section className="lg:col-span-5 rounded-2xl border border-[#E4E1D8] bg-white p-6">
+                <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                  Causas del estudio ({cases.length})
+                </h3>
+                {cases.length === 0 ? (
+                  <p className="text-[15px] text-[#666C65]">
+                    Todavía no hay expedientes cargados.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {cases.map((c) => {
+                      const isSelected = selectedCase?.id === c.id;
+                      return (
+                        <button
+                          key={c.id}
+                          onClick={() => setSelectedCase(c)}
+                          className={`w-full text-left rounded-xl border p-4 transition-colors cursor-pointer ${
+                            isSelected
+                              ? "border-[#3E5236] bg-[#EEF2EB]"
+                              : "border-[#E4E1D8] bg-[#FCFBF9] hover:bg-[#F3F1EA]"
+                          }`}
+                        >
+                          <p className="text-base font-semibold text-[#1C1E1C]">{c.title}</p>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-sm text-[#565C55]">
+                            {c.reference_code && (
+                              <span className="font-code text-xs rounded-md bg-white border border-[#DCD8CC] px-2 py-0.5 text-[#3B403A]">
+                                {c.reference_code}
+                              </span>
+                            )}
+                            <span>Creado: {formatDateTime(c.created_at)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
 
-                <section className="lg:col-span-7">
-                  {!selectedCase ? (
-                    <div className="h-64 bg-white border border-dashed border-zinc-300 rounded-xl flex flex-col items-center justify-center text-zinc-400 text-sm">
-                      <Lock className="w-6 h-6 mb-2 text-zinc-300" />
-                      Seleccioná un expediente para inspeccionar su bóveda cifrada
-                    </div>
-                  ) : (
-                    <div className="bg-white border border-zinc-200 rounded-xl p-6">
-                      <div className="flex items-start justify-between gap-4 pb-5 mb-5 border-b border-zinc-100">
-                        <div>
-                          <span className="text-xs font-mono text-zinc-500">
-                            {selectedCase.reference_code}
-                          </span>
-                          <h3 className="text-lg font-semibold text-zinc-900">
-                            {selectedCase.title}
-                          </h3>
-                        </div>
-
-                        <label className="flex items-center gap-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-900 text-xs font-medium px-3.5 py-2 rounded-lg transition cursor-pointer shrink-0">
-                          <Upload className="w-3.5 h-3.5" />
-                          Subir documento
-                          <input type="file" className="hidden" onChange={handleFileUpload} />
-                        </label>
+              <section className="lg:col-span-7 rounded-2xl border border-[#E4E1D8] bg-white p-6">
+                {!selectedCase ? (
+                  <p className="text-[15px] text-[#666C65]">
+                    Seleccioná un expediente de la izquierda para ver o subir documentos.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-5 border-b border-[#E4E1D8]">
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.16em] text-[#666C65]">
+                          Expediente seleccionado
+                        </p>
+                        <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mt-0.5">
+                          {selectedCase.title}
+                        </h3>
                       </div>
 
-                      {loadingDocs ? (
-                        <p className="text-sm text-zinc-400">Cargando documentos...</p>
-                      ) : documents.length === 0 ? (
-                        <p className="text-sm text-zinc-400">
-                          Todavía no hay documentos cifrados en este expediente.
+                      <label className="inline-flex items-center justify-center rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-5 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0">
+                        {uploading ? "Cifrando y subiendo..." : "Subir documento cifrado"}
+                        <input
+                          type="file"
+                          className="hidden"
+                          disabled={uploading}
+                          onChange={handleUploadDocument}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="mt-5 space-y-3">
+                      {documents.length === 0 ? (
+                        <p className="text-[15px] text-[#666C65]">
+                          Este expediente aún no tiene documentos en bóveda.
                         </p>
                       ) : (
-                        <ul className="divide-y divide-zinc-100">
-                          {documents.map((doc) => (
-                            <li
-                              key={doc.id}
-                              className="py-3.5 flex items-center justify-between gap-4"
+                        documents.map((doc) => (
+                          <div
+                            key={doc.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-base font-medium text-[#1C1E1C] truncate">
+                                {doc.filename}
+                              </p>
+                              <p className="text-sm text-[#565C55] mt-0.5">
+                                {formatBytes(doc.size_bytes)} · {formatDateTime(doc.created_at)}
+                              </p>
+                              <p className="font-code text-xs text-[#6B716A] mt-1 truncate">
+                                SHA-256: {doc.sha256}
+                              </p>
+                            </div>
+                            <button
+                              onClick={() => handleDownloadDocument(doc)}
+                              className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium shrink-0 transition-colors cursor-pointer"
                             >
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <FileText className="w-4 h-4 text-zinc-400 shrink-0" />
-                                  <p className="text-sm font-medium text-zinc-900 truncate">
-                                    {doc.filename}
-                                  </p>
-                                </div>
-                                <p className="text-[11px] font-mono text-zinc-400 mt-1 truncate">
-                                  SHA-256: {doc.sha256.slice(0, 24)}… · {doc.size_bytes} B
-                                </p>
-                              </div>
-
-                              <button
-                                onClick={() =>
-                                  api.downloadDocument(session.token, doc.id, doc.filename)
-                                }
-                                className="flex items-center gap-1.5 text-xs font-medium text-zinc-700 hover:text-zinc-950 border border-zinc-200 hover:border-zinc-400 px-3 py-1.5 rounded-lg transition cursor-pointer shrink-0"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                                Descifrar
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
+                              Descargar archivo
+                            </button>
+                          </div>
+                        ))
                       )}
                     </div>
-                  )}
-                </section>
-              </div>
-            </>
-          )}
+                  </>
+                )}
+              </section>
+            </div>
+          </div>
+        )}
 
-          {/* ==================== TAB 2: PLAZOS PROCESALES ==================== */}
-          {activeTab === 'deadlines' && (
-            <>
-              <header className="flex flex-wrap items-end justify-between gap-4 pb-6 mb-8 border-b border-zinc-200">
-                <h2 className="text-3xl font-semibold tracking-tight text-zinc-900">
+        {/* ==================== TAB: PLAZOS PROCESALES ==================== */}
+        {activeTab === "deadlines" && (
+          <div className="space-y-8">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+              <div>
+                <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
                   Plazos procesales
                 </h2>
-                <div className="flex items-center gap-3">
-                  {session.role === 'admin' && (
-                    <button
-                      onClick={handleDispatchAlerts}
-                      disabled={dispatching}
-                      className="flex items-center gap-2 bg-white border border-zinc-300 text-zinc-900 text-sm font-medium px-4 py-2.5 rounded-lg hover:border-zinc-900 transition cursor-pointer disabled:opacity-50"
-                    >
-                      <Send className="w-4 h-4" />
-                      {dispatching ? 'Enviando...' : 'Despachar alertas (48h)'}
-                    </button>
-                  )}
-                  <button
-                    onClick={() => setShowNewDeadline(true)}
-                    className="flex items-center gap-2 bg-[#0B0D10] text-white text-sm font-medium px-4 py-2.5 rounded-lg hover:bg-zinc-800 transition cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    Nuevo plazo
-                  </button>
-                </div>
-              </header>
+                <p className="mt-1.5 text-[15px] text-[#565C55]">
+                  El vigilante automático envía alertas por correo cuando un vencimiento entra en las próximas 48 horas.
+                </p>
+              </div>
 
-              {deadlines.length === 0 ? (
-                <div className="bg-white border border-dashed border-zinc-300 rounded-xl p-12 text-center text-sm text-zinc-400">
-                  No hay plazos procesales registrados.
+              {role === "admin" && (
+                <button
+                  onClick={handleDispatchAlerts}
+                  disabled={dispatching}
+                  className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] disabled:opacity-60 px-5 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0"
+                >
+                  {dispatching ? "Despachando..." : "Despachar alertas ahora (48h)"}
+                </button>
+              )}
+            </div>
+
+            {/* Formulario de nuevo plazo */}
+            <form
+              onSubmit={handleCreateDeadline}
+              className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
+            >
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Agendar vencimiento
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Expediente
+                  </label>
+                  <select
+                    required
+                    value={dlCaseId}
+                    onChange={(e) => setDlCaseId(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  >
+                    <option value="">Seleccionar expediente...</option>
+                    {cases.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.title}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Descripción del plazo
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={dlTitle}
+                    onChange={(e) => setDlTitle(e.target.value)}
+                    placeholder="Ej. Contestación de traslado"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Fecha y hora límite
+                  </label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={dlDueAt}
+                    onChange={(e) => setDlDueAt(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-4">
+                <button
+                  type="submit"
+                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                >
+                  Guardar plazo
+                </button>
+              </div>
+            </form>
+
+            {/* Lista de plazos */}
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Agenda de vencimientos ({deadlines.length})
+              </h3>
+              {deadlines.length === 0 ? (
+                <p className="text-[15px] text-[#666C65]">No hay plazos registrados.</p>
               ) : (
-                <div className="bg-white border border-zinc-200 rounded-xl divide-y divide-zinc-100">
+                <div className="space-y-3">
                   {deadlines.map((dl) => {
-                    const isCompleted = dl.status === 'completed';
+                    const isCompleted = dl.status === "completed";
+                    const isOverdue = !isCompleted && new Date(dl.due_at).getTime() < Date.now();
+
+                    const badgeClass = isCompleted
+                      ? "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                      : isOverdue
+                      ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
+                      : "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]";
+
+                    const badgeLabel = isCompleted
+                      ? "Cumplido"
+                      : isOverdue
+                      ? "Vencido"
+                      : "Pendiente";
+
                     return (
                       <div
                         key={dl.id}
-                        className="p-5 flex flex-wrap items-center justify-between gap-4"
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2.5 mb-1">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2.5">
                             <span
-                              className={`inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-full ${
-                                isCompleted
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-amber-50 text-amber-700 border border-amber-200'
-                              }`}
+                              className={`inline-block rounded-lg border px-2.5 py-0.5 text-xs font-semibold ${badgeClass}`}
                             >
-                              {isCompleted ? (
-                                <CheckCircle2 className="w-3 h-3" />
-                              ) : (
-                                <Clock className="w-3 h-3" />
-                              )}
-                              {isCompleted ? 'cumplido' : 'pendiente'}
+                              {badgeLabel}
                             </span>
-                            <span className="text-xs text-zinc-500 truncate">{dl.case_title}</span>
+                            <p className="text-base font-semibold text-[#1C1E1C]">{dl.title}</p>
                           </div>
-                          <p
-                            className={`font-medium ${
-                              isCompleted ? 'line-through text-zinc-400' : 'text-zinc-900'
-                            }`}
-                          >
-                            {dl.title}
+                          <p className="text-sm text-[#565C55] mt-1">
+                            Expediente: <strong className="font-medium text-[#2F332E]">{dl.case_title}</strong>
                           </p>
-                          <p className="text-xs font-mono text-zinc-400 mt-1">
-                            Vence: {new Date(dl.due_at).toLocaleString('es-AR')}
-                            {dl.notified_at ? ' · Notificado por email' : ''}
+                          <p className="text-sm text-[#565C55] mt-0.5">
+                            Vence: <span className="font-code">{formatDateTime(dl.due_at)}</span>
+                            {dl.notified_at && (
+                              <span className="ml-2 text-[#3E5236] font-medium">
+                                · Notificado por email
+                              </span>
+                            )}
                           </p>
                         </div>
 
                         {!isCompleted && (
                           <button
                             onClick={() => handleCompleteDeadline(dl.id)}
-                            className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3 py-1.5 rounded-lg transition cursor-pointer"
+                            className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium shrink-0 transition-colors cursor-pointer"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
                             Marcar cumplido
                           </button>
                         )}
@@ -704,189 +982,161 @@ export default function App() {
                   })}
                 </div>
               )}
-            </>
-          )}
+            </section>
+          </div>
+        )}
 
-          {/* ==================== TAB 3: AUDITORÍA SHA-256 (ADMIN) ==================== */}
-          {activeTab === 'audit' && session.role === 'admin' && (
-            <>
-              <header className="flex items-end justify-between pb-6 mb-8 border-b border-zinc-200">
-                <h2 className="text-3xl font-semibold tracking-tight text-zinc-900">
-                  Auditoría criptográfica
-                </h2>
-                <button
-                  onClick={runAuditVerify}
-                  disabled={auditLoading}
-                  className="flex items-center gap-2 bg-[#0B0D10] text-white text-sm font-medium px-4 py-2.5 rounded-lg hover:bg-zinc-800 transition cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-4 h-4 ${auditLoading ? 'animate-spin' : ''}`} />
-                  {auditLoading ? 'Verificando...' : 'Verificar cadena ahora'}
-                </button>
-              </header>
+        {/* ==================== TAB: AUDITORÍA SHA-256 ==================== */}
+        {activeTab === "audit" && role === "admin" && (
+          <div className="space-y-8">
+            <div>
+              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+                Auditoría criptográfica SHA-256
+              </h2>
+              <p className="mt-1.5 text-[15px] text-[#565C55]">
+                Recalcula cada eslabón del registro del estudio para confirmar que ningún evento ni responsable fue alterado en la base de datos.
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-6">
+              <button
+                onClick={handleVerifyAudit}
+                disabled={auditLoading}
+                className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-3 text-base font-medium transition-colors cursor-pointer"
+              >
+                {auditLoading ? "Verificando cadena..." : "Verificar integridad de la cadena"}
+              </button>
 
               {auditResult && (
                 <div
-                  className={`rounded-2xl border p-8 ${
+                  className={`rounded-xl border p-6 ${
                     auditResult.valid
-                      ? 'bg-emerald-50/60 border-emerald-200'
-                      : 'bg-red-50/70 border-red-200'
+                      ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#2F4028]"
+                      : "border-[#E3C1C6] bg-[#F9ECEE] text-[#7D222D]"
                   }`}
                 >
-                  <div className="flex items-center gap-3 mb-6">
+                  <h3 className="font-editorial text-2xl font-medium">
+                    {auditResult.valid
+                      ? "Cadena íntegra — sin alteraciones detectadas"
+                      : "Alerta de integridad — cadena adulterada"}
+                  </h3>
+                  <div className="mt-3 space-y-1.5 text-[15px]">
+                    <p>
+                      Eventos verificados: <strong>{auditResult.checked_entries}</strong>
+                    </p>
                     {auditResult.valid ? (
-                      <ShieldCheck className="w-8 h-8 text-emerald-600" />
-                    ) : (
-                      <ShieldAlert className="w-8 h-8 text-red-600" />
-                    )}
-                    <div>
-                      <h3
-                        className={`text-lg font-semibold ${
-                          auditResult.valid ? 'text-emerald-950' : 'text-red-950'
-                        }`}
-                      >
-                        {auditResult.valid
-                          ? 'Cadena de custodia íntegra'
-                          : 'Alerta: manipulación detectada en audit_logs'}
-                      </h3>
-                      <p
-                        className={`text-xs font-mono ${
-                          auditResult.valid ? 'text-emerald-700' : 'text-red-700'
-                        }`}
-                      >
-                        HTTP {auditResult.status} · {auditResult.checked_entries} registro(s)
-                        verificados
+                      <p className="font-code text-xs break-all pt-1">
+                        Hash cabeza actual: {auditResult.head_hash}
                       </p>
-                    </div>
+                    ) : (
+                      <>
+                        <p>
+                          Ruptura detectada en registro ID:{" "}
+                          <strong className="font-code">{auditResult.broken_at_id}</strong>
+                        </p>
+                        <p>Motivo: {auditResult.reason}</p>
+                      </>
+                    )}
                   </div>
-
-                  {auditResult.valid ? (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
-                      <div className="bg-white/80 border border-emerald-200/70 rounded-xl p-4">
-                        <p className="text-zinc-400 uppercase mb-1">Tenant UUID</p>
-                        <p className="text-zinc-900 break-all">{auditResult.tenant_id}</p>
-                      </div>
-                      <div className="bg-white/80 border border-emerald-200/70 rounded-xl p-4">
-                        <p className="text-zinc-400 uppercase mb-1">Head Hash (SHA-256)</p>
-                        <p className="text-zinc-900 break-all">{auditResult.head_hash}</p>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-3 text-xs font-mono">
-                      <div className="bg-white/90 border border-red-200 rounded-xl p-4">
-                        <p className="text-red-600 font-semibold mb-1">
-                          Ruptura en fila ID #{auditResult.broken_at_id}
-                        </p>
-                        <p className="text-zinc-700">{auditResult.reason}</p>
-                      </div>
-                      <div className="bg-white/90 border border-red-200 rounded-xl p-4 space-y-2">
-                        <p className="text-zinc-500">
-                          Esperado:{' '}
-                          <span className="text-zinc-900 break-all">
-                            {auditResult.expected_entry_hash || auditResult.expected_prev_hash}
-                          </span>
-                        </p>
-                        <p className="text-zinc-500">
-                          Encontrado:{' '}
-                          <span className="text-red-700 break-all">
-                            {auditResult.actual_entry_hash || auditResult.actual_prev_hash}
-                          </span>
-                        </p>
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
-            </>
-          )}
+            </div>
+          </div>
+        )}
 
-          {/* ==================== TAB 4: EQUIPO / INVITACIONES (ADMIN) ==================== */}
-          {activeTab === 'team' && session.role === 'admin' && (
-            <>
-              <header className="pb-6 mb-8 border-b border-zinc-200">
-                <h2 className="text-3xl font-semibold tracking-tight text-zinc-900">
-                  Equipo e invitaciones
-                </h2>
-                <p className="text-sm text-zinc-500 mt-1">
-                  Solo se aceptan correos pertenecientes a los dominios autorizados del estudio.
-                </p>
-              </header>
+        {/* ==================== TAB: EQUIPO E INVITACIONES ==================== */}
+        {activeTab === "team" && role === "admin" && (
+          <div className="space-y-8">
+            <div>
+              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+                Equipo e invitaciones
+              </h2>
+              <p className="mt-1.5 text-[15px] text-[#565C55]">
+                Solo se admiten invitaciones hacia dominios institucionales autorizados para este estudio.
+              </p>
+            </div>
 
-              <form
-                onSubmit={handleCreateInvitation}
-                className="bg-white border border-zinc-200 rounded-xl p-6 mb-8 flex flex-wrap items-end gap-4"
-              >
-                <div className="flex-1 min-w-[240px]">
-                  <label className="block text-xs font-medium text-zinc-600 mb-1.5">
-                    Correo institucional
+            <form
+              onSubmit={handleSendInvite}
+              className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
+            >
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Invitar miembro al estudio
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Correo electrónico institucional
                   </label>
                   <input
                     type="email"
                     required
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
-                    placeholder="socio@norte.com"
-                    className="w-full border border-zinc-200 rounded-lg px-3.5 py-2 text-sm focus:outline-none focus:border-zinc-900"
+                    placeholder="abogado@estudio.com"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                   />
                 </div>
-
-                <div className="w-48">
-                  <label className="block text-xs font-medium text-zinc-600 mb-1.5">Rol</label>
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Rol asignado
+                  </label>
                   <select
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value)}
-                    className="w-full border border-zinc-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:border-zinc-900"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                   >
-                    <option value="lawyer">lawyer (Abogado)</option>
-                    <option value="admin">admin (Administrador)</option>
+                    <option value="lawyer">Abogado</option>
+                    <option value="admin">Administrador</option>
                   </select>
                 </div>
-
+              </div>
+              <div className="mt-4">
                 <button
                   type="submit"
                   disabled={inviting}
-                  className="flex items-center gap-2 bg-[#0B0D10] text-white text-sm font-medium px-4 py-2 rounded-lg hover:bg-zinc-800 transition cursor-pointer disabled:opacity-50"
+                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                 >
-                  <Mail className="w-4 h-4" />
-                  {inviting ? 'Enviando...' : 'Enviar invitación'}
+                  {inviting ? "Enviando invitación..." : "Enviar invitación por correo"}
                 </button>
-              </form>
+              </div>
+            </form>
 
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
+                Historial de invitaciones ({invitations.length})
+              </h3>
               {invitations.length === 0 ? (
-                <div className="bg-white border border-dashed border-zinc-300 rounded-xl p-12 text-center text-sm text-zinc-400">
-                  Todavía no enviaste invitaciones.
-                </div>
+                <p className="text-[15px] text-[#666C65]">No hay invitaciones emitidas.</p>
               ) : (
-                <div className="bg-white border border-zinc-200 rounded-xl divide-y divide-zinc-100">
+                <div className="space-y-3">
                   {invitations.map((inv) => {
+                    const statusClass = inv.accepted_at
+                      ? "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                      : inv.expired
+                      ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
+                      : "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]";
+
                     const statusLabel = inv.accepted_at
-                      ? 'aceptada'
+                      ? "Activada"
                       : inv.expired
-                      ? 'expirada'
-                      : 'pendiente';
-                    const badgeClass = inv.accepted_at
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : inv.expired
-                      ? 'bg-red-50 text-red-700 border-red-200'
-                      : 'bg-amber-50 text-amber-700 border-amber-200';
+                      ? "Expirada"
+                      : "Pendiente";
+
                     return (
                       <div
                         key={inv.id}
-                        className="p-5 flex flex-wrap items-center justify-between gap-4"
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
                       >
                         <div>
-                          <div className="flex items-center gap-2.5">
-                            <p className="font-medium text-zinc-900">{inv.email}</p>
-                            <span className="text-[11px] font-mono uppercase text-zinc-500 bg-zinc-100 px-2 py-0.5 rounded">
-                              {inv.role}
-                            </span>
-                          </div>
-                          <p className="text-xs font-mono text-zinc-400 mt-1">
-                            Vence: {new Date(inv.expires_at).toLocaleString('es-AR')}
+                          <p className="text-base font-medium text-[#1C1E1C]">{inv.email}</p>
+                          <p className="text-sm text-[#565C55] mt-0.5">
+                            Rol: {inv.role === "admin" ? "Administrador" : "Abogado"} · Expira:{" "}
+                            <span className="font-code">{formatDateTime(inv.expires_at)}</span>
                           </p>
                         </div>
-
                         <span
-                          className={`text-[11px] font-mono px-2.5 py-1 rounded-full border ${badgeClass}`}
+                          className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 ${statusClass}`}
                         >
                           {statusLabel}
                         </span>
@@ -895,143 +1145,10 @@ export default function App() {
                   })}
                 </div>
               )}
-            </>
-          )}
-        </div>
+            </section>
+          </div>
+        )}
       </main>
-
-      {/* Modal Nuevo Expediente */}
-      {showNewCase && (
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white/95 backdrop-blur-md border border-zinc-200 rounded-2xl w-full max-w-md p-6 shadow-xl">
-            <div className="flex items-center justify-between mb-5">
-              <h3 className="font-semibold text-zinc-900">Nuevo expediente</h3>
-              <button
-                onClick={() => setShowNewCase(false)}
-                className="text-zinc-400 hover:text-zinc-700"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateCase} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 mb-1">
-                  Carátula / Título
-                </label>
-                <input
-                  required
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="Ej: Escritura Compraventa Inmueble 14"
-                  className="w-full border border-zinc-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-zinc-900"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 mb-1">
-                  Código de referencia
-                </label>
-                <input
-                  value={newRef}
-                  onChange={(e) => setNewRef(e.target.value)}
-                  placeholder="EXP-2026-300"
-                  className="w-full border border-zinc-200 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-zinc-900"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowNewCase(false)}
-                  className="px-4 py-2 text-sm text-zinc-600 hover:text-zinc-900"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-sm font-medium bg-[#0B0D10] text-white rounded-lg hover:bg-zinc-800 cursor-pointer"
-                >
-                  Crear expediente
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal Nuevo Plazo Procesal */}
-      {showNewDeadline && (
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white/95 backdrop-blur-md border border-zinc-200 rounded-2xl w-full max-w-md p-6 shadow-xl">
-            <div className="flex items-center justify-between mb-5">
-              <h3 className="font-semibold text-zinc-900">Nuevo plazo procesal</h3>
-              <button
-                onClick={() => setShowNewDeadline(false)}
-                className="text-zinc-400 hover:text-zinc-700"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateDeadline} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 mb-1">Expediente</label>
-                <select
-                  required
-                  value={dlCaseId}
-                  onChange={(e) => setDlCaseId(e.target.value)}
-                  className="w-full border border-zinc-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:border-zinc-900"
-                >
-                  {cases.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.reference_code ? `${c.reference_code} — ` : ''}
-                      {c.title}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 mb-1">
-                  Descripción del vencimiento
-                </label>
-                <input
-                  required
-                  value={dlTitle}
-                  onChange={(e) => setDlTitle(e.target.value)}
-                  placeholder="Ej: Presentar recurso de apelación"
-                  className="w-full border border-zinc-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-zinc-900"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 mb-1">
-                  Fecha y hora límite
-                </label>
-                <input
-                  type="datetime-local"
-                  required
-                  value={dlDueAt}
-                  onChange={(e) => setDlDueAt(e.target.value)}
-                  className="w-full border border-zinc-200 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-zinc-900"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowNewDeadline(false)}
-                  className="px-4 py-2 text-sm text-zinc-600 hover:text-zinc-900"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-sm font-medium bg-[#0B0D10] text-white rounded-lg hover:bg-zinc-800 cursor-pointer"
-                >
-                  Guardar plazo
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

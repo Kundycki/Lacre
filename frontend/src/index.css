@@ -1,6 +1,88 @@
 @import "tailwindcss";
 
-@theme {
-  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+:root {
+  --font-editorial: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-ui: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-code: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+body {
+  font-family: var(--font-ui);
+  font-size: 16px;
+  line-height: 1.5;
+  background-color: #f7f6f2;
+  color: #1c1e1c;
+}
+
+.font-editorial {
+  font-family: var(--font-editorial);
+}
+
+.font-code {
+  font-family: var(--font-code);
+}
+@keyframes lacre-drift-olive {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.85;
+  }
+  50% {
+    transform: translate3d(60px, 45px, 0) scale(1.12);
+    opacity: 1;
+  }
+}
+
+@keyframes lacre-drift-gold {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1.05);
+    opacity: 0.75;
+  }
+  50% {
+    transform: translate3d(-65px, -40px, 0) scale(0.95);
+    opacity: 1;
+  }
+}
+
+.animate-lacre-olive {
+  animation: lacre-drift-olive 18s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-lacre-gold {
+  animation: lacre-drift-gold 22s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-lacre-olive,
+  .animate-lacre-gold {
+    animation: none;
+  }
+}
+/* Halos con gradiente radial suave (sin bordes duros ni blur forzado) */
+.lacre-glow-olive {
+  background: radial-gradient(
+    circle at center,
+    rgba(62, 82, 54, 0.36) 0%,
+    rgba(62, 82, 54, 0.16) 32%,
+    rgba(62, 82, 54, 0.04) 56%,
+    rgba(62, 82, 54, 0) 74%
+  );
+}
+
+.lacre-glow-gold {
+  background: radial-gradient(
+    circle at center,
+    rgba(181, 148, 91, 0.22) 0%,
+    rgba(181, 148, 91, 0.09) 34%,
+    rgba(181, 148, 91, 0.02) 56%,
+    rgba(181, 148, 91, 0) 74%
+  );
+}
+
+/* Grano ultra fino (dithering) para eliminar los anillos de color banding */
+.lacre-noise {
+  background-image: url("data:image/svg+xml,%3Csvg width='256' height='256' viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 256px 256px;
+  opacity: 0.025;
 }
