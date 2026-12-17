@@ -131,6 +131,29 @@ function accessBadge(level) {
   }
 }
 
+const AUDIT_ACTION_META = {
+  "case.emergency_access_granted": { label: "Emergencia activada (Break-Glass)", critical: true },
+  "case.emergency_access_ended": { label: "Emergencia finalizada", critical: false },
+  "case.created": { label: "Expediente creado", critical: false },
+  "case.closed": { label: "Expediente cerrado", critical: false },
+  "case.permission_granted": { label: "Permiso otorgado", critical: false },
+  "case.permission_revoked": { label: "Permiso revocado", critical: false },
+  "document.uploaded": { label: "Documento subido", critical: false },
+  "document.downloaded": { label: "Documento descargado", critical: false },
+  "document.updated": { label: "Documento reemplazado", critical: false },
+  "document.deleted": { label: "Documento eliminado", critical: true },
+  "deadline.created": { label: "Plazo agendado", critical: false },
+  "deadline.completed": { label: "Plazo cumplido", critical: false },
+  "deadline.alert_sent": { label: "Alerta de plazo enviada", critical: false },
+  "user.invited": { label: "Invitación enviada", critical: false },
+  "user.activated": { label: "Cuenta activada", critical: false },
+  "user.password_changed": { label: "Contraseña cambiada", critical: false },
+  "user.profile_updated": { label: "Perfil actualizado", critical: false },
+  "user.registered": { label: "Usuario registrado", critical: false },
+};
+
+const AUDIT_PAGE_SIZE = 20;
+
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem("lacre_token") || "");
   const [role, setRole] = useState(() => localStorage.getItem("lacre_role") || "");
@@ -181,7 +204,17 @@ export default function App() {
   const [newCaseRef, setNewCaseRef] = useState("");
   const [uploading, setUploading] = useState(false);
   const [replacingDocId, setReplacingDocId] = useState("");
-
+  
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditOffset, setAuditOffset] = useState(0);
+  const [auditLogsLoading, setAuditLogsLoading] = useState(false);
+  const [auditAction, setAuditAction] = useState("");
+  const [auditActorId, setAuditActorId] = useState("");
+  const [auditFrom, setAuditFrom] = useState("");
+  const [auditTo, setAuditTo] = useState("");
+  const [copiedHashId, setCopiedHashId] = useState(null);
+  
   // Formulario de permiso sobre expediente
   const [permGranteeId, setPermGranteeId] = useState("");
   const [permLevel, setPermLevel] = useState("viewer");
@@ -839,6 +872,18 @@ export default function App() {
       setDispatching(false);
     }
   };
+  
+  const handleCopyHash = async (log) => {
+    try {
+      await navigator.clipboard.writeText(log.entry_hash);
+      setCopiedHashId(log.id);
+      setTimeout(() => {
+        setCopiedHashId((prev) => (prev === log.id ? null : prev));
+      }, 1800);
+    } catch {
+      setErrorMsg("No se pudo copiar el hash al portapapeles.");
+    }
+  };
 
   const handleVerifyAudit = async () => {
     clearFeedback();
@@ -857,6 +902,48 @@ export default function App() {
       setAuditLoading(false);
     }
   };
+    const loadAuditLogs = useCallback(
+    async (nextOffset = 0, overrides = null) => {
+      if (role !== "admin") return;
+      setAuditLogsLoading(true);
+      try {
+        const filters = overrides || {
+          action: auditAction,
+          actor_id: auditActorId,
+          from: auditFrom,
+          to: auditTo,
+        };
+        const params = new URLSearchParams({
+          limit: String(AUDIT_PAGE_SIZE),
+          offset: String(nextOffset),
+        });
+        if (filters.action) params.set("action", filters.action);
+        if (filters.actor_id) params.set("actor_id", filters.actor_id);
+        if (filters.from) params.set("from", filters.from);
+        if (filters.to) params.set("to", filters.to);
+
+        const res = await authFetch(`/audit/logs?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "No se pudo cargar el historial de auditoría");
+
+        setAuditLogs(data.logs || []);
+        setAuditTotal(data.total || 0);
+        setAuditOffset(data.offset || 0);
+      } catch (err) {
+        if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+      } finally {
+        setAuditLogsLoading(false);
+      }
+    },
+    [authFetch, role, auditAction, auditActorId, auditFrom, auditTo]
+  );
+
+  useEffect(() => {
+    if (token && role === "admin" && activeTab === "audit") {
+      loadAuditLogs(0);
+    }
+  }, [token, role, activeTab, loadAuditLogs]);
+  
 
   const handleSendInvite = async (e) => {
     e.preventDefault();
@@ -2138,18 +2225,29 @@ export default function App() {
                 Auditoría criptográfica SHA-256
               </h2>
               <p className="mt-1.5 text-[15px] text-[#565C55]">
-                Recalcula cada eslabón del registro del estudio para confirmar que ningún evento ni responsable fue alterado en la base de datos.
+                Verificá la integridad matemática de la cadena y consultá cada evento registrado en el estudio.
               </p>
             </div>
 
+            {/* Verificador de integridad */}
             <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-6">
-              <button
-                onClick={handleVerifyAudit}
-                disabled={auditLoading}
-                className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-3 text-base font-medium transition-colors cursor-pointer"
-              >
-                {auditLoading ? "Verificando cadena..." : "Verificar integridad de la cadena"}
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                    Integridad de la cadena
+                  </h3>
+                  <p className="text-sm text-[#565C55] mt-0.5">
+                    {/*Recalcula cada eslabón para confirmar que ningún registro fue alterado en la base de datos.*/}
+                  </p>
+                </div>
+                <button
+                  onClick={handleVerifyAudit}
+                  disabled={auditLoading}
+                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-3 text-[15px] font-medium transition-colors cursor-pointer"
+                >
+                  {auditLoading ? "Verificando cadena..." : "Verificar integridad"}
+                </button>
+              </div>
 
               {auditResult && (
                 <div
@@ -2175,7 +2273,7 @@ export default function App() {
                     ) : (
                       <>
                         <p>
-                          Ruptura detectada en registro ID:{" "}
+                          {/*Ruptura detectada en registro ID:{" "}*/}
                           <strong className="font-code">{auditResult.broken_at_id}</strong>
                         </p>
                         <p>Motivo: {auditResult.reason}</p>
@@ -2185,6 +2283,228 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {/* Historial filtrable y paginado */}
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-5">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                    Historial de eventos ({auditTotal})
+                  </h3>
+                  <p className="text-sm text-[#565C55] mt-0.5">
+                    Ordenado del más reciente al más antiguo.
+                  </p>
+                </div>
+              </div>
+
+              {/* Filtros */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  loadAuditLogs(0);
+                }}
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2"
+              >
+                <div>
+                  <label className="block text-xs font-medium text-[#3B403A] mb-1">
+                    Acción
+                  </label>
+                  <select
+                    value={auditAction}
+                    onChange={(e) => setAuditAction(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                  >
+                    <option value="">Todas las acciones</option>
+                    {Object.entries(AUDIT_ACTION_META).map(([key, meta]) => (
+                      <option key={key} value={key}>
+                        {meta.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#3B403A] mb-1">
+                    Responsable
+                  </label>
+                  <select
+                    value={auditActorId}
+                    onChange={(e) => setAuditActorId(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                  >
+                    <option value="">Todos los usuarios</option>
+                    {teamMembers.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.full_name ? `${m.full_name} (${m.email})` : m.email}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#3B403A] mb-1">
+                    Desde
+                  </label>
+                  <input
+                    type="date"
+                    value={auditFrom}
+                    onChange={(e) => setAuditFrom(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#3B403A] mb-1">
+                    Hasta
+                  </label>
+                  <input
+                    type="date"
+                    value={auditTo}
+                    onChange={(e) => setAuditTo(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex items-end gap-2">
+                  <button
+                    type="submit"
+                    disabled={auditLogsLoading}
+                    className="flex-1 rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                  >
+                    Filtrar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuditAction("");
+                      setAuditActorId("");
+                      setAuditFrom("");
+                      setAuditTo("");
+                      loadAuditLogs(0, { action: "", actor_id: "", from: "", to: "" });
+                    }}
+                    className="rounded-xl border border-[#D8D4C8] text-[#4E544D] hover:bg-[#F3F1EA] px-3 py-2 text-sm font-medium cursor-pointer"
+                  >
+                    Limpiar
+                  </button>
+                </div>
+              </form>
+
+              {/* Tabla de registros */}
+              {auditLogsLoading ? (
+                <p className="text-[15px] text-[#666C65] py-4">Cargando historial...</p>
+              ) : auditLogs.length === 0 ? (
+                <p className="text-[15px] text-[#666C65] py-4">
+                  {/*No se encontraron eventos para los filtros seleccionados.*/}
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="border-b border-[#E4E1D8] text-xs uppercase tracking-wider text-[#666C65]">
+                        <th className="py-3 pr-4 font-medium">ID</th>
+                        <th className="py-3 pr-4 font-medium">Fecha</th>
+                        <th className="py-3 pr-4 font-medium">Responsable</th>
+                        <th className="py-3 pr-4 font-medium">Evento</th>
+                        <th className="py-3 pr-4 font-medium">Objeto / Detalle</th>
+                        <th className="py-3 font-medium">Hash SHA-256</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#EFECE4]">
+                      {auditLogs.map((log) => {
+                        const meta = AUDIT_ACTION_META[log.action] || {
+                          label: log.action,
+                          critical: false,
+                        };
+                        const actorDisplay =
+                          log.actor_name || log.actor_email || "Sistema (Worker)";
+                        return (
+                          <tr key={log.id} className="align-top hover:bg-[#FCFBF9]">
+                            <td className="py-3 pr-4 font-code text-xs text-[#6B716A]">
+                              #{log.id}
+                            </td>
+                            <td className="py-3 pr-4 whitespace-nowrap font-code text-xs text-[#3B403A]">
+                              {formatDateTime(log.created_at)}
+                            </td>
+                            <td className="py-3 pr-4">
+                              <p className="font-medium text-[#1C1E1C]">{actorDisplay}</p>
+                              {log.actor_name && log.actor_email && (
+                                <p className="text-xs text-[#6B716A]">{log.actor_email}</p>
+                              )}
+                            </td>
+                            <td className="py-3 pr-4">
+                              <span
+                                className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${
+                                  meta.critical
+                                    ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
+                                    : "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                                }`}
+                              >
+                                {meta.label}
+                              </span>
+                            </td>
+                            <td className="py-3 pr-4 max-w-sm">
+                              <p
+                                className="text-sm font-medium text-[#1C1E1C] break-words"
+                                title={`${log.target_type}: ${log.target_id}`}
+                              >
+                                {log.target_label || `${log.target_type}: ${log.target_id}`}
+                              </p>
+                              {log.detail && (
+                                <p className="mt-1 text-xs text-[#7D222D] bg-[#F9ECEE] border border-[#E3C1C6] rounded-md px-2 py-1">
+                                  Motivo: {log.detail}
+                                </p>
+                              )}
+                            </td>
+                            <td className="py-3 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyHash(log)}
+                                title={`Copiar SHA-256 completo:\n${log.entry_hash}`}
+                                className={`rounded-lg border px-2.5 py-1 font-code text-xs transition-colors cursor-pointer ${
+                                  copiedHashId === log.id
+                                    ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#3E5236] font-semibold"
+                                    : "border-[#D8D4C8] bg-[#FCFBF9] text-[#4E544D] hover:bg-[#F3F1EA]"
+                                }`}
+                              >
+                                {copiedHashId === log.id ? "Copiado ✓" : log.entry_hash.slice(0, 8)}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Paginación */}
+              {auditTotal > AUDIT_PAGE_SIZE && (
+                <div className="flex items-center justify-between pt-3 border-t border-[#E4E1D8] text-sm">
+                  <span className="text-[#565C55]">
+                    Mostrando {auditOffset + 1}–{Math.min(auditOffset + auditLogs.length, auditTotal)} de{" "}
+                    {auditTotal}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={auditOffset === 0 || auditLogsLoading}
+                      onClick={() => loadAuditLogs(Math.max(0, auditOffset - AUDIT_PAGE_SIZE))}
+                      className="rounded-xl border border-[#D8D4C8] px-3.5 py-1.5 text-sm font-medium text-[#1C1E1C] hover:bg-[#F3F1EA] disabled:opacity-45 cursor-pointer"
+                    >
+                      Anterior
+                    </button>
+                    <button
+                      type="button"
+                      disabled={auditOffset + AUDIT_PAGE_SIZE >= auditTotal || auditLogsLoading}
+                      onClick={() => loadAuditLogs(auditOffset + AUDIT_PAGE_SIZE)}
+                      className="rounded-xl border border-[#D8D4C8] px-3.5 py-1.5 text-sm font-medium text-[#1C1E1C] hover:bg-[#F3F1EA] disabled:opacity-45 cursor-pointer"
+                    >
+                      Siguiente
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
           </div>
         )}
       </main>

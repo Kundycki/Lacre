@@ -1879,6 +1879,145 @@ int main() {
             }
         }
     );
+    CROW_ROUTE(app, "/audit/logs").methods(crow::HTTPMethod::GET)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Permisos insuficientes: se requiere rol admin"})");
+            }
+
+            auto get_qparam = [&](const char* key) -> std::string {
+                const char* v = req.url_params.get(key);
+                return v != nullptr ? trim_copy(std::string(v)) : "";
+            };
+
+            int limit = 25;
+            int offset = 0;
+            try {
+                const std::string limit_str = get_qparam("limit");
+                if (!limit_str.empty()) limit = std::clamp(std::stoi(limit_str), 1, 100);
+                const std::string offset_str = get_qparam("offset");
+                if (!offset_str.empty()) offset = std::max(0, std::stoi(offset_str));
+            } catch (...) {
+                return crow::response(400, R"({"error":"Parametros limit u offset invalidos"})");
+            }
+
+            const std::string action_filter = get_qparam("action");
+            const std::string actor_filter = get_qparam("actor_id");
+            const std::string from_filter = get_qparam("from");
+            const std::string to_filter = get_qparam("to");
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto count_row = tx.exec_params1(
+                    "SELECT COUNT(*) "
+                    "FROM audit_logs a "
+                    "WHERE a.tenant_id = $1::uuid "
+                    "  AND ($2 = '' OR a.action = $2) "
+                    "  AND ($3 = '' OR a.actor_id = NULLIF($3, '')::uuid) "
+                    "  AND ($4 = '' OR a.created_at >= NULLIF($4, '')::date) "
+                    "  AND ($5 = '' OR a.created_at < (NULLIF($5, '')::date + INTERVAL '1 day'))",
+                    claims->tenant_id, action_filter, actor_filter, from_filter, to_filter
+                );
+                const long long total = count_row[0].as<long long>();
+
+                auto rows = tx.exec_params(
+                    "SELECT a.id, a.created_at::text, COALESCE(a.actor_id::text, ''), "
+                    "       COALESCE(u.email, ''), COALESCE(u.full_name, ''), "
+                    "       a.action, a.target_type, a.target_id, a.entry_hash, "
+                    "       COALESCE(e.reason, ''), "
+                    "       COALESCE("
+                    "         CASE a.target_type "
+                    "           WHEN 'user' THEN "
+                    "             CASE WHEN COALESCE(tu.full_name, '') <> '' "
+                    "                  THEN tu.full_name || ' (' || tu.email || ')' "
+                    "                  ELSE tu.email END "
+                    "           WHEN 'invitation' THEN "
+                    "             CASE WHEN inv.id IS NOT NULL THEN 'Invitación a ' || inv.email END "
+                    "           WHEN 'case' THEN "
+                    "             CASE WHEN c.id IS NOT NULL THEN "
+                    "               c.title || CASE WHEN COALESCE(c.reference_code, '') <> '' THEN ' · ' || c.reference_code ELSE '' END "
+                    "             END "
+                    "           WHEN 'document' THEN "
+                    "             CASE WHEN d.id IS NOT NULL "
+                    "                  THEN d.filename || COALESCE(' — ' || dc.title, '') "
+                    "                  ELSE 'Documento eliminado' END "
+                    "           WHEN 'deadline' THEN "
+                    "             CASE WHEN dl.id IS NOT NULL "
+                    "                  THEN dl.title || COALESCE(' — ' || dlc.title, '') END "
+                    "           WHEN 'case_permission' THEN "
+                    "             CASE WHEN cp.id IS NOT NULL THEN "
+                    "               COALESCE(NULLIF(cpu.full_name, ''), cpu.email, 'Integrante') || COALESCE(' en ' || cpc.title, '') "
+                    "             END "
+                    "           WHEN 'case_emergency' THEN "
+                    "             COALESCE(ec.title, 'Expediente') "
+                    "         END, "
+                    "         ''"
+                    "       ) AS target_label "
+                    "FROM audit_logs a "
+                    "LEFT JOIN users u ON u.id = a.actor_id "
+                    "LEFT JOIN users tu ON a.target_type = 'user' AND tu.id::text = a.target_id "
+                    "LEFT JOIN invitations inv ON a.target_type = 'invitation' AND inv.id::text = a.target_id "
+                    "LEFT JOIN cases c ON a.target_type = 'case' AND c.id::text = a.target_id "
+                    "LEFT JOIN documents d ON a.target_type = 'document' AND d.id::text = a.target_id "
+                    "LEFT JOIN cases dc ON dc.id = d.case_id "
+                    "LEFT JOIN deadlines dl ON a.target_type = 'deadline' AND dl.id::text = a.target_id "
+                    "LEFT JOIN cases dlc ON dlc.id = dl.case_id "
+                    "LEFT JOIN case_permissions cp ON a.target_type = 'case_permission' AND cp.id::text = a.target_id "
+                    "LEFT JOIN cases cpc ON cpc.id = cp.case_id "
+                    "LEFT JOIN users cpu ON cpu.id = cp.grantee_id "
+                    "LEFT JOIN case_emergency_access e ON a.target_type = 'case_emergency' AND e.id::text = a.target_id "
+                    "LEFT JOIN cases ec ON ec.id = e.case_id "
+                    "WHERE a.tenant_id = $1::uuid "
+                    "  AND ($2 = '' OR a.action = $2) "
+                    "  AND ($3 = '' OR a.actor_id = NULLIF($3, '')::uuid) "
+                    "  AND ($4 = '' OR a.created_at >= NULLIF($4, '')::date) "
+                    "  AND ($5 = '' OR a.created_at < (NULLIF($5, '')::date + INTERVAL '1 day')) "
+                    "ORDER BY a.id DESC "
+                    "LIMIT $6 OFFSET $7",
+                    claims->tenant_id, action_filter, actor_filter, from_filter, to_filter,
+                    limit, offset
+                );
+                tx.commit();
+
+                std::vector<crow::json::wvalue> items;
+                items.reserve(rows.size());
+                for (const auto& r : rows) {
+                    crow::json::wvalue item;
+                    item["id"] = r[0].as<long long>();
+                    item["created_at"] = r[1].as<std::string>();
+                    item["actor_id"] = r[2].as<std::string>();
+                    item["actor_email"] = r[3].as<std::string>();
+                    item["actor_name"] = r[4].as<std::string>();
+                    item["action"] = r[5].as<std::string>();
+                    item["target_type"] = r[6].as<std::string>();
+                    item["target_id"] = r[7].as<std::string>();
+                    item["entry_hash"] = r[8].as<std::string>();
+                    item["detail"] = r[9].as<std::string>();
+                    item["target_label"] = r[10].as<std::string>();
+                    items.push_back(std::move(item));
+                }
+
+                crow::json::wvalue res;
+                res["total"] = total;
+                res["limit"] = limit;
+                res["offset"] = offset;
+                res["count"] = static_cast<long long>(items.size());
+                res["logs"] = std::move(items);
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
 
     // =========================================================================
     // PLAZOS PROCESALES (FILTRADOS POR ETHICAL WALL)
