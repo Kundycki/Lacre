@@ -246,28 +246,55 @@ static long long run_alert_worker_cycle(
 }
 
 int main() {
+    const std::string app_env = get_env_or("BOVEDA_ENV", "development");
+    const bool is_prod = (app_env == "production" || app_env == "prod");
     const std::string conn_str = get_env_or(
         "DATABASE_URL",
         "host=127.0.0.1 port=5432 dbname=boveda_db user=boveda_app password=boveda_app_dev_password"
     );
 
+    if (is_prod && conn_str.find("boveda_app_dev_password") != std::string::npos) {
+        std::cerr << "[FATAL] BOVEDA_ENV=production no permite usar la contraseña de desarrollo de PostgreSQL.\n";
+        return 1;
+    }
+
     const char* env_master_key = std::getenv("BOVEDA_MASTER_KEY");
     std::string master_key_hex;
     if (env_master_key != nullptr && *env_master_key != '\0') {
         master_key_hex = env_master_key;
+    } else if (is_prod) {
+        std::cerr << "[FATAL] Falta BOVEDA_MASTER_KEY (64 caracteres hex) en modo production.\n";
+        return 1;
     } else {
-        std::cerr << "[WARN] BOVEDA_MASTER_KEY no definida: usando clave fija SOLO PARA DESARROLLO.\n";
+        // Dejá acá el mismo valor hex de desarrollo que ya tenías en tu else
         master_key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::cerr << "[WARN] Usando BOVEDA_MASTER_KEY de desarrollo (solo permitido fuera de production).\n";
     }
-    const auto master_key = boveda::crypto::parse_key_hex(master_key_hex);
+
+    decltype(boveda::crypto::parse_key_hex(master_key_hex)) master_key{};
+    try {
+        master_key = boveda::crypto::parse_key_hex(master_key_hex);
+    } catch (const std::exception& ex) {
+        std::cerr << "[FATAL] BOVEDA_MASTER_KEY inválida: " << ex.what() << "\n";
+        return 1;
+    }
 
     const char* env_jwt_secret = std::getenv("BOVEDA_JWT_SECRET");
     std::string jwt_secret;
     if (env_jwt_secret != nullptr && *env_jwt_secret != '\0') {
         jwt_secret = env_jwt_secret;
+    } else if (is_prod) {
+        std::cerr << "[FATAL] Falta BOVEDA_JWT_SECRET en modo production.\n";
+        return 1;
     } else {
-        std::cerr << "[WARN] BOVEDA_JWT_SECRET no definida: usando secreto fijo SOLO PARA DESARROLLO.\n";
-        jwt_secret = "dev_jwt_secret_cambiar_en_produccion_por_32_bytes_aleatorios";
+        // Dejá acá el mismo fallback de desarrollo que ya tenías en tu else
+        jwt_secret = "dev-jwt-secret-change-in-production";
+        std::cerr << "[WARN] Usando BOVEDA_JWT_SECRET de desarrollo (solo permitido fuera de production).\n";
+    }
+
+    if (is_prod && jwt_secret.size() < 32) {
+        std::cerr << "[FATAL] BOVEDA_JWT_SECRET debe tener al menos 32 caracteres en modo production.\n";
+        return 1;
     }
 
     const fs::path vault_dir = get_env_or("VAULT_DIR", "./vault_storage");
