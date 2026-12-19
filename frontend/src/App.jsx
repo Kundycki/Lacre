@@ -126,13 +126,13 @@ function accessBadge(level) {
     default:
       return {
         label: "Sin acceso",
-        cls: "bg-[#F2F1EC] text-[#6B716A] border-[#DCD8CC]",
+        cls: "bg-[#F2F1EC] text-[#4A5049] border-[#DCD8CC]",
       };
   }
 }
 
 const AUDIT_ACTION_META = {
-  "case.emergency_access_granted": { label: "Emergencia activada (Break-Glass)", critical: true },
+  "case.emergency_access_granted": { label: "Acceso de emergencia activado", critical: true },
   "case.emergency_access_ended": { label: "Emergencia finalizada", critical: false },
   "case.created": { label: "Expediente creado", critical: false },
   "case.closed": { label: "Expediente cerrado", critical: false },
@@ -219,6 +219,7 @@ export default function App() {
   const [auditFrom, setAuditFrom] = useState("");
   const [auditTo, setAuditTo] = useState("");
   const [copiedHashId, setCopiedHashId] = useState(null);
+  const [copiedDocHashId, setCopiedDocHashId] = useState(null);
   
   // Formulario de permiso sobre expediente
   const [permGranteeId, setPermGranteeId] = useState("");
@@ -902,7 +903,19 @@ export default function App() {
         setCopiedHashId((prev) => (prev === log.id ? null : prev));
       }, 1800);
     } catch {
-      setErrorMsg("No se pudo copiar el hash al portapapeles.");
+      setErrorMsg("No se pudo copiar el sello digital al portapapeles.");
+    }
+  };
+
+  const handleCopyDocHash = async (doc) => {
+    try {
+      await navigator.clipboard.writeText(doc.sha256);
+      setCopiedDocHashId(doc.id);
+      setTimeout(() => {
+        setCopiedDocHashId((prev) => (prev === doc.id ? null : prev));
+      }, 1800);
+    } catch {
+      setErrorMsg("No se pudo copiar el sello digital al portapapeles.");
     }
   };
 
@@ -1196,11 +1209,10 @@ export default function App() {
     { id: "cases", label: "Expedientes y documentos" },
     { id: "deadlines", label: "Plazos procesales" },
     { id: "team", label: role === "admin" ? "Equipo e invitaciones" : "Equipo del estudio" },
-    { id: "account", label: "Mi cuenta" },
     ...(role === "admin"
       ? [
-          { id: "emergency", label: "Modo Emergencia" },
-          { id: "audit", label: "Auditoría SHA-256" },
+          { id: "emergency", label: "Acceso de emergencia" },
+          { id: "audit", label: "Registro de auditoría" },
         ]
       : []),
   ];
@@ -1213,11 +1225,11 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-[#F7F6F2] text-[#1C1E1C]">
-      {/* Sidebar */}
-      <aside className="w-full md:w-72 shrink-0 bg-[#121614] text-[#F7F6F2] flex flex-col justify-between border-b md:border-b-0 md:border-r border-white/10">
+      {/* Sidebar fija a la pantalla en escritorio */}
+      <aside className="w-full md:w-72 shrink-0 bg-[#121614] text-[#F7F6F2] flex flex-col justify-between border-b md:border-b-0 md:border-r border-white/10 md:sticky md:top-0 md:h-screen md:overflow-y-auto">
         <div className="p-6">
-          <div className="pb-6 border-b border-white/10">
-            <p className="text-[11px] uppercase tracking-[0.22em] text-[#C2A66B]">
+          <div className="pb-5 border-b border-white/10">
+            <p className="text-xs uppercase tracking-[0.22em] text-[#C2A66B]">
               Bóveda Jurídica
             </p>
             <h1 className="font-editorial text-4xl font-medium tracking-tight text-[#F7F6F2] mt-1">
@@ -1225,26 +1237,53 @@ export default function App() {
             </h1>
           </div>
 
-          <div className="mt-5 mb-6 rounded-xl bg-white/[0.04] border border-white/10 p-3.5 flex items-center gap-3">
-            <UserAvatar
-              name={accountInfo?.full_name}
-              email={userEmail}
-              avatarData={accountInfo?.avatar_data}
-              size="md"
-              dark
-            />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium text-[#F7F6F2] truncate" title={displayName}>
-                {displayName}
-              </p>
-              {accountInfo?.full_name && (
-                <p className="text-xs text-[#A5AEA5] truncate" title={userEmail}>
-                  {userEmail}
+          {/* Tarjeta de perfil con Mi cuenta y Cerrar sesión integrados */}
+          <div className="mt-5 mb-6 rounded-xl bg-white/[0.05] border border-white/12 p-3.5">
+            <div className="flex items-center gap-3">
+              <UserAvatar
+                name={accountInfo?.full_name}
+                email={userEmail}
+                avatarData={accountInfo?.avatar_data}
+                size="md"
+                dark
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-[15px] font-medium text-[#F7F6F2] truncate" title={displayName}>
+                  {displayName}
                 </p>
-              )}
-              <span className="mt-1.5 inline-block rounded-md border border-[#C2A66B]/35 bg-[#C2A66B]/10 px-2 py-0.5 text-[11px] font-medium text-[#D8BF87]">
-                {role === "admin" ? "Administrador del estudio" : "Abogado"}
-              </span>
+                {accountInfo?.full_name && (
+                  <p className="text-[13px] text-[#C5CCC4] truncate" title={userEmail}>
+                    {userEmail}
+                  </p>
+                )}
+                <span className="mt-1.5 inline-block rounded-md border border-[#C2A66B]/40 bg-[#C2A66B]/12 px-2 py-0.5 text-xs font-medium text-[#DFC893]">
+                  {role === "admin" ? "Administrador del estudio" : "Abogado"}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-3.5 pt-3 border-t border-white/10 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  clearFeedback();
+                  setActiveTab("account");
+                }}
+                className={`rounded-lg px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                  activeTab === "account"
+                    ? "bg-[#3E5236] text-[#F7F6F2] border border-[#5B7550]/60"
+                    : "border border-white/15 bg-white/[0.03] text-[#E6EAE4] hover:bg-white/[0.1]"
+                }`}
+              >
+                Mi cuenta
+              </button>
+              <button
+                type="button"
+                onClick={() => handleLogout()}
+                className="rounded-lg border border-white/15 bg-transparent hover:bg-[#7D222D]/30 hover:border-[#B8505C]/50 px-3 py-2 text-xs font-medium text-[#E6EAE4] transition-colors cursor-pointer"
+              >
+                Cerrar sesión
+              </button>
             </div>
           </div>
 
@@ -1261,7 +1300,7 @@ export default function App() {
                   className={`w-full text-left rounded-xl px-4 py-3 text-[15px] font-medium transition-colors cursor-pointer ${
                     active
                       ? "bg-[#3E5236] text-[#F7F6F2] border border-[#5B7550]/60"
-                      : "text-[#C9CFC7] hover:bg-white/[0.06] hover:text-[#F7F6F2] border border-transparent"
+                      : "text-[#D4DAD2] hover:bg-white/[0.06] hover:text-[#F7F6F2] border border-transparent"
                   }`}
                 >
                   {item.label}
@@ -1271,13 +1310,8 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="p-6 border-t border-white/10">
-          <button
-            onClick={() => handleLogout()}
-            className="w-full rounded-xl border border-white/15 bg-transparent hover:bg-[#7D222D]/25 hover:border-[#B8505C]/40 px-4 py-2.5 text-[15px] font-medium text-[#E6EAE4] transition-colors cursor-pointer"
-          >
-            Cerrar sesión
-          </button>
+        <div className="px-6 py-4 border-t border-white/10 text-xs text-[#9AA39B]">
+          Bóveda cifrada · AES-256-GCM
         </div>
       </aside>
 
@@ -1314,7 +1348,7 @@ export default function App() {
               <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
                 Expedientes y documentos
               </h2>
-              <p className="mt-1.5 text-[15px] text-[#565C55]">
+              <p className="mt-1.5 text-[15px] text-[#444A43]">
                 Secreto profesional activo: solo ves expedientes de tu titularidad o donde recibiste permiso explícito.
               </p>
             </div>
@@ -1371,7 +1405,7 @@ export default function App() {
                   Mis expedientes accesibles ({cases.length})
                 </h3>
                 {cases.length === 0 ? (
-                  <p className="text-[15px] text-[#666C65]">
+                  <p className="text-[15px] text-[#4A5049]">
                     Todavía no tenés expedientes propios ni compartidos.
                   </p>
                 ) : (
@@ -1402,7 +1436,7 @@ export default function App() {
                             )}
                           </div>
                           <p className="text-base font-semibold text-[#1C1E1C]">{c.title}</p>
-                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-sm text-[#565C55]">
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-sm text-[#444A43]">
                             {c.reference_code && (
                               <span className="font-code text-xs rounded-md bg-white border border-[#DCD8CC] px-2 py-0.5 text-[#3B403A]">
                                 {c.reference_code}
@@ -1423,7 +1457,7 @@ export default function App() {
                 {/* Documentos del expediente */}
                 <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
                   {!selectedCase ? (
-                    <p className="text-[15px] text-[#666C65]">
+                    <p className="text-[15px] text-[#4A5049]">
                       Seleccioná un expediente de la izquierda para ver sus documentos y permisos.
                     </p>
                   ) : (
@@ -1447,7 +1481,7 @@ export default function App() {
                           <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mt-1.5">
                             {selectedCase.title}
                           </h3>
-                          <p className="text-sm text-[#565C55] mt-0.5">
+                          <p className="text-sm text-[#444A43] mt-0.5">
                             Propietario:{" "}
                             <strong className="font-medium">
                               {selectedCase.owner_name
@@ -1482,7 +1516,7 @@ export default function App() {
 
                       <div className="mt-5 space-y-3">
                         {documents.length === 0 ? (
-                          <p className="text-[15px] text-[#666C65]">
+                          <p className="text-[15px] text-[#4A5049]">
                             Este expediente aún no tiene documentos en bóveda.
                           </p>
                         ) : (
@@ -1496,27 +1530,40 @@ export default function App() {
                                   <p className="text-base font-medium text-[#1C1E1C] truncate">
                                     {doc.filename}
                                   </p>
-                                  <p className="text-sm text-[#565C55] mt-0.5">
+                                  <p className="text-sm text-[#444A43] mt-0.5">
                                     {formatBytes(doc.size_bytes)} · {formatDateTime(doc.created_at)}
                                     {(doc.uploaded_by_name || doc.uploaded_by_email) &&
                                       ` · Subido por ${doc.uploaded_by_name || doc.uploaded_by_email}`}
                                   </p>
-                                  <p className="font-code text-xs text-[#6B716A] mt-1 truncate">
-                                    SHA-256: {doc.sha256}
-                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyDocHash(doc)}
+                                    title={`Copiar sello SHA-256 completo:\n${doc.sha256}`}
+                                    className={`mt-2 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors cursor-pointer ${
+                                      copiedDocHashId === doc.id
+                                        ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#3E5236] font-semibold"
+                                        : "border-[#D8D4C8] bg-white text-[#4A5049] hover:bg-[#F3F1EA]"
+                                    }`}
+                                  >
+                                    <span>
+                                      {copiedDocHashId === doc.id
+                                        ? "Sello digital copiado ✓"
+                                        : `Sello digital: ${doc.sha256.slice(0, 10)} · Copiar`}
+                                    </span>
+                                  </button>
                                 </div>
 
                                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                                   <button
                                     onClick={() => handleDownloadDocument(doc)}
-                                    className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer"
+                                    className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer"
                                   >
                                     Descargar
                                   </button>
 
                                   {doc.can_edit && (
                                     <>
-                                      <label className="rounded-xl border border-[#855D1B]/50 text-[#855D1B] hover:bg-[#FBF6EB] px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer">
+                                      <label className="rounded-xl border border-[#855D1B]/50 text-[#855D1B] hover:bg-[#FBF6EB] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer">
                                         {replacingDocId === doc.id ? "Guardando..." : "Reemplazar"}
                                         <input
                                           type="file"
@@ -1527,7 +1574,7 @@ export default function App() {
                                       </label>
                                       <button
                                         onClick={() => handleDeleteDocument(doc)}
-                                        className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer"
+                                        className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer"
                                       >
                                         Eliminar
                                       </button>
@@ -1550,7 +1597,7 @@ export default function App() {
                       <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                         Permisos del expediente
                       </h3>
-                      <p className="text-sm text-[#565C55] mt-1">
+                      <p className="text-sm text-[#444A43] mt-1">
                         Otorgá acceso explícito a otros integrantes del estudio. Los visitantes nunca pueden modificar ni borrar archivos ajenos.
                       </p>
                     </div>
@@ -1620,7 +1667,7 @@ export default function App() {
                         </div>
                       )}
 
-                      <div className="sm:col-span-2">
+                      <div className="sm:col-span-2 flex flex-wrap items-center gap-3">
                         <button
                           type="submit"
                           disabled={permSaving || otherMembers.length === 0}
@@ -1628,6 +1675,11 @@ export default function App() {
                         >
                           {permSaving ? "Otorgando permiso..." : "Otorgar permiso"}
                         </button>
+                        {otherMembers.length === 0 && (
+                          <span className="text-sm text-[#4A5049]">
+                            Todavía no hay otros integrantes en el estudio para compartir este expediente.
+                          </span>
+                        )}
                       </div>
                     </form>
 
@@ -1646,7 +1698,7 @@ export default function App() {
                                 {p.grantee_email} ·{" "}
                                 {p.access_level === "editor" ? "Editor" : "Observador"}
                               </p>
-                              <p className="text-xs text-[#565C55] mt-0.5">
+                              <p className="text-xs text-[#444A43] mt-0.5">
                                 {p.grant_type === "until_closed"
                                   ? "Vigente hasta cerrar la causa"
                                   : `Temporal · Vence: ${formatDateTime(p.expires_at)}`}
@@ -1661,7 +1713,7 @@ export default function App() {
                                 Revocar
                               </button>
                             ) : (
-                              <span className="text-xs font-medium text-[#6B716A]">Finalizado</span>
+                              <span className="text-xs font-medium text-[#4A5049]">Finalizado</span>
                             )}
                           </div>
                         ))}
@@ -1682,7 +1734,7 @@ export default function App() {
                 <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
                   Plazos procesales
                 </h2>
-                <p className="mt-1.5 text-[15px] text-[#565C55]">
+                <p className="mt-1.5 text-[15px] text-[#444A43]">
                   El vigilante automático envía alertas por correo cuando un vencimiento entra en las próximas 48 horas.
                 </p>
               </div>
@@ -1768,7 +1820,7 @@ export default function App() {
                 Agenda de vencimientos ({deadlines.length})
               </h3>
               {deadlines.length === 0 ? (
-                <p className="text-[15px] text-[#666C65]">No hay plazos registrados.</p>
+                <p className="text-[15px] text-[#4A5049]">No hay plazos registrados.</p>
               ) : (
                 <div className="space-y-3">
                   {deadlines.map((dl) => {
@@ -1801,11 +1853,11 @@ export default function App() {
                             </span>
                             <p className="text-base font-semibold text-[#1C1E1C]">{dl.title}</p>
                           </div>
-                          <p className="text-sm text-[#565C55] mt-1">
+                          <p className="text-sm text-[#444A43] mt-1">
                             Expediente:{" "}
                             <strong className="font-medium text-[#2F332E]">{dl.case_title}</strong>
                           </p>
-                          <p className="text-sm text-[#565C55] mt-0.5">
+                          <p className="text-sm text-[#444A43] mt-0.5">
                             Vence: <span className="font-code">{formatDateTime(dl.due_at)}</span>
                             {dl.notified_at && (
                               <span className="ml-2 text-[#3E5236] font-medium">
@@ -1839,7 +1891,7 @@ export default function App() {
               <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
                 {role === "admin" ? "Equipo e invitaciones" : "Equipo del estudio"}
               </h2>
-              <p className="mt-1.5 text-[15px] text-[#565C55]">
+              <p className="mt-1.5 text-[15px] text-[#444A43]">
                 Integrantes habilitados dentro del estudio para colaborar en expedientes mediante permisos explícitos.
               </p>
             </div>
@@ -1868,7 +1920,7 @@ export default function App() {
                             <span className="ml-2 text-xs font-semibold text-[#3E5236]">(Vos)</span>
                           )}
                         </p>
-                        <p className="text-sm text-[#565C55] mt-0.5 truncate">
+                        <p className="text-sm text-[#444A43] mt-0.5 truncate">
                           {m.full_name ? `${m.email} · ` : ""}
                           Alta: <span className="font-code">{formatDateTime(m.created_at)}</span>
                         </p>
@@ -1895,38 +1947,40 @@ export default function App() {
                     <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                       Dominios institucionales autorizados ({allowedDomains.length})
                     </h3>
-                    <p className="text-sm text-[#565C55] mt-1">
+                    <p className="text-sm text-[#444A43] mt-1">
                       Solo se pueden emitir invitaciones a correos que pertenezcan a estos dominios.
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap gap-2">
-                    {allowedDomains.length === 0 ? (
-                      <span className="text-sm text-[#666C65]">
-                        No hay dominios autorizados cargados todavía.
-                      </span>
-                    ) : (
-                      allowedDomains.map((dom) => (
-                        <span
-                          key={dom}
-                          className="inline-flex items-center gap-2 rounded-full border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-1.5 text-sm font-code text-[#1C1E1C]"
-                        >
-                          <span>@{dom}</span>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveDomain(dom)}
-                            disabled={domainBusy || allowedDomains.length <= 1}
-                            title={
-                              allowedDomains.length <= 1
-                                ? "Debe quedar al menos un dominio autorizado"
-                                : `Quitar @${dom}`
-                            }
-                            className="text-xs font-sans text-[#6B716A] hover:text-[#7D222D] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-                          >
-                            ✕
-                          </button>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-2.5">
+                      {allowedDomains.length === 0 ? (
+                        <span className="text-sm text-[#4A5049]">
+                          No hay dominios autorizados cargados todavía.
                         </span>
-                      ))
+                      ) : (
+                        allowedDomains.map((dom) => (
+                          <span
+                            key={dom}
+                            className="inline-flex items-center gap-2.5 rounded-full border border-[#D8D4C8] bg-[#FCFBF9] pl-3.5 pr-2 py-1.5 text-sm font-code text-[#1C1E1C]"
+                          >
+                            <span>@{dom}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveDomain(dom)}
+                              disabled={domainBusy || allowedDomains.length <= 1}
+                              className="rounded-full px-2 py-0.5 text-xs font-sans font-medium text-[#7D222D] hover:bg-[#F9ECEE] disabled:text-[#4A5049] disabled:opacity-50 disabled:hover:bg-transparent disabled:cursor-not-allowed cursor-pointer"
+                            >
+                              Quitar
+                            </button>
+                          </span>
+                        ))
+                      )}
+                    </div>
+                    {allowedDomains.length === 1 && (
+                      <p className="text-sm text-[#4A5049]">
+                        Debe quedar al menos un dominio autorizado para poder invitar integrantes.
+                      </p>
                     )}
                   </div>
 
@@ -1972,7 +2026,7 @@ export default function App() {
                         className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                       />
                       {allowedDomains.length > 0 && (
-                        <p className="mt-1.5 text-xs text-[#565C55]">
+                        <p className="mt-1.5 text-xs text-[#444A43]">
                           Dominios habilitados:{" "}
                           <span className="font-code">
                             {allowedDomains.map((d) => `@${d}`).join(", ")}
@@ -2010,7 +2064,7 @@ export default function App() {
                     Historial de invitaciones ({invitations.length})
                   </h3>
                   {invitations.length === 0 ? (
-                    <p className="text-[15px] text-[#666C65]">No hay invitaciones emitidas.</p>
+                    <p className="text-[15px] text-[#4A5049]">No hay invitaciones emitidas.</p>
                   ) : (
                     <div className="space-y-3">
                       {invitations.map((inv) => {
@@ -2033,7 +2087,7 @@ export default function App() {
                           >
                             <div>
                               <p className="text-base font-medium text-[#1C1E1C]">{inv.email}</p>
-                              <p className="text-sm text-[#565C55] mt-0.5">
+                              <p className="text-sm text-[#444A43] mt-0.5">
                                 Rol: {inv.role === "admin" ? "Administrador" : "Abogado"} · Expira:{" "}
                                 <span className="font-code">{formatDateTime(inv.expires_at)}</span>
                               </p>
@@ -2061,7 +2115,7 @@ export default function App() {
               <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
                 Mi cuenta
               </h2>
-              <p className="mt-1.5 text-[15px] text-[#565C55]">
+              <p className="mt-1.5 text-[15px] text-[#444A43]">
                 Información de tu perfil institucional, identidad opcional y gestión de credenciales.
               </p>
             </div>
@@ -2072,25 +2126,25 @@ export default function App() {
               </h3>
               <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-[15px]">
                 <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
-                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Correo</dt>
+                  <dt className="text-xs uppercase tracking-wider text-[#4A5049]">Correo</dt>
                   <dd className="mt-1 font-medium text-[#1C1E1C]">
                     {accountInfo?.email || userEmail}
                   </dd>
                 </div>
                 <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
-                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Estudio</dt>
+                  <dt className="text-xs uppercase tracking-wider text-[#4A5049]">Estudio</dt>
                   <dd className="mt-1 font-medium text-[#1C1E1C]">
                     {accountInfo?.tenant_name || "—"}
                   </dd>
                 </div>
                 <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
-                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Rol</dt>
+                  <dt className="text-xs uppercase tracking-wider text-[#4A5049]">Rol</dt>
                   <dd className="mt-1 font-medium text-[#1C1E1C]">
                     {(accountInfo?.role || role) === "admin" ? "Administrador del estudio" : "Abogado"}
                   </dd>
                 </div>
                 <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
-                  <dt className="text-xs uppercase tracking-wider text-[#666C65]">Cuenta creada</dt>
+                  <dt className="text-xs uppercase tracking-wider text-[#4A5049]">Cuenta creada</dt>
                   <dd className="mt-1 font-code text-sm text-[#1C1E1C]">
                     {formatDateTime(accountInfo?.created_at)}
                   </dd>
@@ -2108,7 +2162,7 @@ export default function App() {
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                     Nombre y foto de perfil (opcional)
                   </h3>
-                  <p className="text-sm text-[#565C55] mt-1">
+                  <p className="text-sm text-[#444A43] mt-1">
                     Si no cargás foto, se muestran tus iniciales automáticamente.
                   </p>
                 </div>
@@ -2228,9 +2282,9 @@ export default function App() {
           <div className="space-y-8">
             <div>
               <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
-                Modo Emergencia (Break-Glass)
+                Acceso de emergencia (24 horas)
               </h2>
-              <p className="mt-1.5 text-[15px] text-[#565C55]">
+              <p className="mt-1.5 text-[15px] text-[#444A43]">
                 Acceso temporal por 24 horas para continuidad operativa. Exige motivo obligatorio, notifica inmediatamente por correo al Propietario y sella el evento en la cadena SHA-256.
               </p>
             </div>
@@ -2292,7 +2346,7 @@ export default function App() {
                 Directorio mínimo de causas del estudio ({adminDirectory.length})
               </h3>
               {adminDirectory.length === 0 ? (
-                <p className="text-[15px] text-[#666C65]">No hay expedientes en el estudio.</p>
+                <p className="text-[15px] text-[#4A5049]">No hay expedientes en el estudio.</p>
               ) : (
                 <div className="space-y-3">
                   {adminDirectory.map((c) => {
@@ -2316,7 +2370,7 @@ export default function App() {
                             )}
                           </div>
                           <p className="text-base font-semibold text-[#1C1E1C] mt-1">{c.title}</p>
-                          <p className="text-sm text-[#565C55] mt-0.5">
+                          <p className="text-sm text-[#444A43] mt-0.5">
                             Propietario: <strong className="font-medium">{c.owner_email}</strong>
                             {c.emergency_active && (
                               <span className="ml-2 text-[#7D222D] font-medium">
@@ -2328,7 +2382,7 @@ export default function App() {
 
                         <div className="shrink-0">
                           {c.access_level === "owner" ? (
-                            <span className="text-xs font-medium text-[#565C55]">Sos propietario</span>
+                            <span className="text-xs font-medium text-[#444A43]">Sos propietario</span>
                           ) : c.emergency_active ? (
                             <button
                               onClick={() => handleEndEmergency(c.id)}
@@ -2362,10 +2416,10 @@ export default function App() {
           <div className="space-y-8">
             <div>
               <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
-                Auditoría criptográfica SHA-256
+                Registro de auditoría
               </h2>
-              <p className="mt-1.5 text-[15px] text-[#565C55]">
-                Verificá la integridad matemática de la cadena y consultá cada evento registrado en el estudio.
+              <p className="mt-1.5 text-[15px] text-[#444A43]">
+                Consultá cada acción realizada en el estudio y verificá que ningún registro haya sido alterado.
               </p>
             </div>
 
@@ -2376,8 +2430,8 @@ export default function App() {
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                     Integridad de la cadena
                   </h3>
-                  <p className="text-sm text-[#565C55] mt-0.5">
-                    {/*Recalcula cada eslabón para confirmar que ningún registro fue alterado en la base de datos.*/}
+                  <p className="text-sm text-[#444A43] mt-0.5">
+                    Comprueba el sello digital de cada registro para confirmar que el historial permanece intacto.
                   </p>
                 </div>
                 <button
@@ -2413,7 +2467,7 @@ export default function App() {
                     ) : (
                       <>
                         <p>
-                          {/*Ruptura detectada en registro ID:{" "}*/}
+                          Alteración detectada en registro ID:{" "}
                           <strong className="font-code">{auditResult.broken_at_id}</strong>
                         </p>
                         <p>Motivo: {auditResult.reason}</p>
@@ -2431,7 +2485,7 @@ export default function App() {
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                     Historial de eventos ({auditTotal})
                   </h3>
-                  <p className="text-sm text-[#565C55] mt-0.5">
+                  <p className="text-sm text-[#444A43] mt-0.5">
                     Ordenado del más reciente al más antiguo.
                   </p>
                 </div>
@@ -2531,22 +2585,22 @@ export default function App() {
 
               {/* Tabla de registros */}
               {auditLogsLoading ? (
-                <p className="text-[15px] text-[#666C65] py-4">Cargando historial...</p>
+                <p className="text-[15px] text-[#4A5049] py-4">Cargando historial...</p>
               ) : auditLogs.length === 0 ? (
-                <p className="text-[15px] text-[#666C65] py-4">
-                  {/*No se encontraron eventos para los filtros seleccionados.*/}
+                <p className="text-[15px] text-[#4A5049] py-4">
+                  No se encontraron eventos para los filtros seleccionados.
                 </p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-sm">
                     <thead>
-                      <tr className="border-b border-[#E4E1D8] text-xs uppercase tracking-wider text-[#666C65]">
+                      <tr className="border-b border-[#E4E1D8] text-xs uppercase tracking-wider text-[#4A5049]">
                         <th className="py-3 pr-4 font-medium">ID</th>
                         <th className="py-3 pr-4 font-medium">Fecha</th>
                         <th className="py-3 pr-4 font-medium">Responsable</th>
                         <th className="py-3 pr-4 font-medium">Evento</th>
                         <th className="py-3 pr-4 font-medium">Objeto / Detalle</th>
-                        <th className="py-3 font-medium">Hash SHA-256</th>
+                        <th className="py-3 font-medium">Sello digital</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#EFECE4]">
@@ -2559,7 +2613,7 @@ export default function App() {
                           log.actor_name || log.actor_email || "Sistema (Worker)";
                         return (
                           <tr key={log.id} className="align-top hover:bg-[#FCFBF9]">
-                            <td className="py-3 pr-4 font-code text-xs text-[#6B716A]">
+                            <td className="py-3 pr-4 font-code text-xs text-[#4A5049]">
                               #{log.id}
                             </td>
                             <td className="py-3 pr-4 whitespace-nowrap font-code text-xs text-[#3B403A]">
@@ -2568,7 +2622,7 @@ export default function App() {
                             <td className="py-3 pr-4">
                               <p className="font-medium text-[#1C1E1C]">{actorDisplay}</p>
                               {log.actor_name && log.actor_email && (
-                                <p className="text-xs text-[#6B716A]">{log.actor_email}</p>
+                                <p className="text-xs text-[#4A5049]">{log.actor_email}</p>
                               )}
                             </td>
                             <td className="py-3 pr-4">
@@ -2620,7 +2674,7 @@ export default function App() {
               {/* Paginación */}
               {auditTotal > AUDIT_PAGE_SIZE && (
                 <div className="flex items-center justify-between pt-3 border-t border-[#E4E1D8] text-sm">
-                  <span className="text-[#565C55]">
+                  <span className="text-[#444A43]">
                     Mostrando {auditOffset + 1}–{Math.min(auditOffset + auditLogs.length, auditTotal)} de{" "}
                     {auditTotal}
                   </span>
