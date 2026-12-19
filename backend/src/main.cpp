@@ -245,6 +245,28 @@ static long long run_alert_worker_cycle(
     return sent;
 }
 
+static std::string normalize_domain(std::string raw) {
+    raw = trim_copy(raw);
+    if (!raw.empty() && raw[0] == '@') {
+        raw.erase(0, 1);
+    }
+    for (char& c : raw) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return raw;
+}
+
+static bool is_valid_domain(const std::string& d) {
+    if (d.size() < 3 || d.size() > 253) return false;
+    if (d.front() == '.' || d.back() == '.' || d.front() == '-' || d.back() == '-') return false;
+    if (d.find('.') == std::string::npos || d.find("..") != std::string::npos) return false;
+    for (char c : d) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 int main() {
     const std::string app_env = get_env_or("BOVEDA_ENV", "development");
     const bool is_prod = (app_env == "production" || app_env == "prod");
@@ -767,102 +789,14 @@ int main() {
         }
     );
 
-    CROW_ROUTE(app, "/team/invitations").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, smtp_cfg](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
-            if (!claims) {
-                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
-            }
-            if (claims->role != "admin") {
-                return crow::response(403, R"({"error":"Permisos insuficientes: solo administradores pueden invitar usuarios"})");
-            }
-
-            auto body = crow::json::load(req.body);
-            if (!body || !body.has("email")) {
-                return crow::response(400, R"({"error":"Falta el campo email"})");
-            }
-
-            std::string email = body["email"].s();
-            std::transform(email.begin(), email.end(), email.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            const std::string role = body.has("role") ? std::string(body["role"].s()) : "lawyer";
-
-            if (!is_valid_role(role)) {
-                return crow::response(400, R"({"error":"Rol invalido: use 'admin' o 'lawyer'"})");
-            }
-
-            const std::string domain = extract_email_domain(email);
-            if (domain.empty()) {
-                return crow::response(400, R"({"error":"Formato de correo invalido"})");
-            }
-
-            try {
-                pqxx::connection conn(conn_str);
-                pqxx::work tx(conn);
-                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
-
-                auto dom_check = tx.exec_params(
-                    "SELECT 1 FROM tenants WHERE id = $1::uuid AND $2 = ANY(allowed_domains)",
-                    claims->tenant_id, domain
-                );
-                if (dom_check.empty()) {
-                    return crow::response(403, R"({"error":"El dominio del correo no esta autorizado para este estudio"})");
-                }
-
-                const std::string raw_token = generate_random_hex(32);
-                const std::string token_hash = boveda::crypto::sha256_hex(raw_token);
-
-                auto inserted = tx.exec_params1(
-                    "INSERT INTO invitations (tenant_id, email, role, token_hash, invited_by, expires_at) "
-                    "VALUES ($1::uuid, $2, $3, $4, $5::uuid, NOW() + INTERVAL '48 hours') "
-                    "RETURNING id::text, expires_at::text",
-                    claims->tenant_id, email, role, token_hash, claims->user_id
-                );
-
-                const std::string inv_id = inserted[0].as<std::string>();
-                const std::string expires_at = inserted[1].as<std::string>();
-
-                append_audit_event(tx, claims->tenant_id, claims->user_id, "user.invited", "invitation", inv_id);
-
-                const std::string app_url = get_env_or("FRONTEND_URL", "http://localhost:5173");
-                const std::string invite_link = app_url + "/?invite=" + raw_token;
-
-                const std::string mail_body =
-                    "Fuiste invitado a Lacre con rol " + role + ".\r\n\r\n"
-                    "Activa tu cuenta en las proximas 48 horas desde este enlace:\r\n" +
-                    invite_link + "\r\n";
-
-                boveda::mailer::send_mail(
-                    smtp_cfg,
-                    email,
-                    "[Lacre] Invitacion de acceso institucional",
-                    mail_body
-                );
-
-                tx.commit();
-
-                crow::json::wvalue res;
-                res["id"] = inv_id;
-                res["email"] = email;
-                res["role"] = role;
-                res["expires_at"] = expires_at;
-                return crow::response(201, res);
-            } catch (const std::exception& ex) {
-                crow::json::wvalue err;
-                err["error"] = ex.what();
-                return crow::response(400, err);
-            }
-        }
-    );
-
-    CROW_ROUTE(app, "/team/invitations").methods(crow::HTTPMethod::GET)(
+    CROW_ROUTE(app, "/admin/allowed-domains").methods(crow::HTTPMethod::GET)(
         [conn_str, jwt_secret](const crow::request& req) {
             const auto claims = require_auth(req, jwt_secret);
             if (!claims) {
                 return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
             }
             if (claims->role != "admin") {
-                return crow::response(403, R"({"error":"Permisos insuficientes: se requiere rol admin"})");
+                return crow::response(403, R"({"error":"Solo administradores pueden gestionar dominios autorizados"})");
             }
 
             try {
@@ -870,30 +804,148 @@ int main() {
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
-                auto rows = tx.exec(
-                    "SELECT id::text, email, role, expires_at::text, COALESCE(accepted_at::text, ''), "
-                    "       (accepted_at IS NULL AND expires_at <= NOW()) AS expired "
-                    "FROM invitations "
-                    "ORDER BY created_at DESC"
+                auto rows = tx.exec_params(
+                    "SELECT d FROM tenants, unnest(allowed_domains) AS d "
+                    "WHERE id = $1::uuid ORDER BY d ASC",
+                    claims->tenant_id
                 );
                 tx.commit();
 
-                std::vector<crow::json::wvalue> items;
-                items.reserve(rows.size());
-                for (const auto& r : rows) {
-                    crow::json::wvalue item;
-                    item["id"] = r[0].as<std::string>();
-                    item["email"] = r[1].as<std::string>();
-                    item["role"] = r[2].as<std::string>();
-                    item["expires_at"] = r[3].as<std::string>();
-                    item["accepted_at"] = r[4].as<std::string>();
-                    item["expired"] = r[5].as<bool>();
-                    items.push_back(std::move(item));
+                crow::json::wvalue::list domains;
+                for (const auto& row : rows) {
+                    domains.push_back(row[0].as<std::string>());
+                }
+                crow::json::wvalue res;
+                res["domains"] = std::move(domains);
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/admin/allowed-domains").methods(crow::HTTPMethod::POST)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Solo administradores pueden gestionar dominios autorizados"})");
+            }
+
+            auto body = crow::json::load(req.body);
+            if (!body || !body.has("domain")) {
+                return crow::response(400, R"({"error":"Falta el campo domain"})");
+            }
+
+            const std::string domain = normalize_domain(std::string(body["domain"].s()));
+            if (!is_valid_domain(domain)) {
+                return crow::response(400, R"({"error":"Formato de dominio invalido"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto exists = tx.exec_params(
+                    "SELECT 1 FROM tenants WHERE id = $1::uuid AND $2 = ANY(allowed_domains)",
+                    claims->tenant_id, domain
+                );
+                if (!exists.empty()) {
+                    return crow::response(409, R"({"error":"Ese dominio ya esta autorizado"})");
                 }
 
+                tx.exec_params(
+                    "UPDATE tenants SET allowed_domains = array_append(allowed_domains, $2) "
+                    "WHERE id = $1::uuid",
+                    claims->tenant_id, domain
+                );
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "tenant.domain_added", "tenant", claims->tenant_id);
+
+                auto rows = tx.exec_params(
+                    "SELECT d FROM tenants, unnest(allowed_domains) AS d "
+                    "WHERE id = $1::uuid ORDER BY d ASC",
+                    claims->tenant_id
+                );
+                tx.commit();
+
+                crow::json::wvalue::list domains;
+                for (const auto& row : rows) {
+                    domains.push_back(row[0].as<std::string>());
+                }
                 crow::json::wvalue res;
-                res["count"] = static_cast<long long>(items.size());
-                res["invitations"] = std::move(items);
+                res["status"] = "ok";
+                res["domains"] = std::move(domains);
+                return crow::response(201, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/admin/allowed-domains").methods(crow::HTTPMethod::DELETE)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Solo administradores pueden gestionar dominios autorizados"})");
+            }
+
+            const char* raw_domain = req.url_params.get("domain");
+            if (raw_domain == nullptr || *raw_domain == '\0') {
+                return crow::response(400, R"({"error":"Falta el parametro query ?domain="})");
+            }
+            const std::string domain = normalize_domain(raw_domain);
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto check = tx.exec_params1(
+                    "SELECT COALESCE(array_length(allowed_domains, 1), 0), ($2 = ANY(allowed_domains)) "
+                    "FROM tenants WHERE id = $1::uuid",
+                    claims->tenant_id, domain
+                );
+                const int total = check[0].as<int>();
+                const bool found = check[1].as<bool>();
+
+                if (!found) {
+                    return crow::response(404, R"({"error":"El dominio no esta en la lista autorizada"})");
+                }
+                if (total <= 1) {
+                    return crow::response(400, R"({"error":"Debe quedar al menos un dominio autorizado para el estudio"})");
+                }
+
+                tx.exec_params(
+                    "UPDATE tenants SET allowed_domains = array_remove(allowed_domains, $2) "
+                    "WHERE id = $1::uuid",
+                    claims->tenant_id, domain
+                );
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "tenant.domain_removed", "tenant", claims->tenant_id);
+
+                auto rows = tx.exec_params(
+                    "SELECT d FROM tenants, unnest(allowed_domains) AS d "
+                    "WHERE id = $1::uuid ORDER BY d ASC",
+                    claims->tenant_id
+                );
+                tx.commit();
+
+                crow::json::wvalue::list domains;
+                for (const auto& row : rows) {
+                    domains.push_back(row[0].as<std::string>());
+                }
+                crow::json::wvalue res;
+                res["status"] = "ok";
+                res["domains"] = std::move(domains);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
                 crow::json::wvalue err;

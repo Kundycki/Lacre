@@ -131,3 +131,39 @@ export const api = {
     throw error;
   },
 };
+
+export async function requestAllowedDomains(token) {
+  const res = await request(`${API_URL}/admin/allowed-domains`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "No se pudieron cargar los dominios");
+  return data.domains || [];
+}
+
+export async function addAllowedDomain(token, domain) {
+  const res = await request(`${API_URL}/admin/allowed-domains`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ domain }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "No se pudo agregar el dominio");
+  return data.domains || [];
+}
+
+export async function removeAllowedDomain(token, domain) {
+  const res = await request(
+    `${API_URL}/admin/allowed-domains?domain=${encodeURIComponent(domain)}`,
+    {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "No se pudo quitar el dominio");
+  return data.domains || [];
+}

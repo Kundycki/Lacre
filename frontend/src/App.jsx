@@ -145,6 +145,8 @@ const AUDIT_ACTION_META = {
   "deadline.created": { label: "Plazo agendado", critical: false },
   "deadline.completed": { label: "Plazo cumplido", critical: false },
   "deadline.alert_sent": { label: "Alerta de plazo enviada", critical: false },
+  "tenant.domain_added": { label: "Dominio autorizado agregado", critical: false },
+  "tenant.domain_removed": { label: "Dominio autorizado eliminado", critical: true },
   "user.invited": { label: "Invitación enviada", critical: false },
   "user.activated": { label: "Cuenta activada", critical: false },
   "user.password_changed": { label: "Contraseña cambiada", critical: false },
@@ -188,12 +190,15 @@ export default function App() {
   const [confirmNewPw, setConfirmNewPw] = useState("");
   const [pwSaving, setPwSaving] = useState(false);
 
-  // Equipo e invitaciones
+  // Equipo, invitaciones y dominios autorizados
   const [teamMembers, setTeamMembers] = useState([]);
   const [invitations, setInvitations] = useState([]);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState("lawyer");
   const [inviting, setInviting] = useState(false);
+  const [allowedDomains, setAllowedDomains] = useState([]);
+  const [newDomain, setNewDomain] = useState("");
+  const [domainBusy, setDomainBusy] = useState(false);
 
   // Expedientes, documentos y permisos
   const [cases, setCases] = useState([]);
@@ -255,6 +260,8 @@ export default function App() {
     setProfileName("");
     setProfileAvatar("");
     setTeamMembers([]);
+    setAllowedDomains([]);
+    setNewDomain("");
     setCases([]);
     setSelectedCase(null);
     setDocuments([]);
@@ -387,6 +394,18 @@ export default function App() {
     }
   }, [authFetch, role]);
 
+  const loadAllowedDomains = useCallback(async () => {
+    if (role !== "admin") return;
+    try {
+      const res = await authFetch("/admin/allowed-domains");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudieron cargar los dominios autorizados");
+      setAllowedDomains(data.domains || []);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  }, [authFetch, role]);
+
   const loadAdminDirectory = useCallback(async () => {
     if (role !== "admin") return;
     try {
@@ -407,6 +426,7 @@ export default function App() {
     loadDeadlines();
     if (role === "admin") {
       loadInvitations();
+      loadAllowedDomains();
       loadAdminDirectory();
     }
   }, [
@@ -417,6 +437,7 @@ export default function App() {
     loadCases,
     loadDeadlines,
     loadInvitations,
+    loadAllowedDomains,
     loadAdminDirectory,
   ]);
 
@@ -944,6 +965,56 @@ export default function App() {
     }
   }, [token, role, activeTab, loadAuditLogs]);
   
+
+  const handleAddDomain = async (e) => {
+    e.preventDefault();
+    clearFeedback();
+    const clean = newDomain.trim();
+    if (!clean) return;
+    setDomainBusy(true);
+    try {
+      const res = await authFetch("/admin/allowed-domains", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain: clean }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo agregar el dominio");
+      setAllowedDomains(data.domains || []);
+      setNewDomain("");
+      setSuccessMsg(`Dominio @${clean.replace(/^@/, "").toLowerCase()} autorizado y registrado en auditoría.`);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setDomainBusy(false);
+    }
+  };
+
+  const handleRemoveDomain = async (domain) => {
+    if (
+      !window.confirm(
+        `¿Quitar @${domain} de los dominios autorizados? No se podrán emitir nuevas invitaciones a ese dominio.`
+      )
+    ) {
+      return;
+    }
+    clearFeedback();
+    setDomainBusy(true);
+    try {
+      const res = await authFetch(
+        `/admin/allowed-domains?domain=${encodeURIComponent(domain)}`,
+        { method: "DELETE" }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo quitar el dominio");
+      setAllowedDomains(data.domains || []);
+      setSuccessMsg(`Dominio @${domain} eliminado y registrado en auditoría.`);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setDomainBusy(false);
+    }
+  };
 
   const handleSendInvite = async (e) => {
     e.preventDefault();
@@ -1819,6 +1890,65 @@ export default function App() {
 
             {role === "admin" && (
               <>
+                <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-4">
+                  <div>
+                    <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                      Dominios institucionales autorizados ({allowedDomains.length})
+                    </h3>
+                    <p className="text-sm text-[#565C55] mt-1">
+                      Solo se pueden emitir invitaciones a correos que pertenezcan a estos dominios.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {allowedDomains.length === 0 ? (
+                      <span className="text-sm text-[#666C65]">
+                        No hay dominios autorizados cargados todavía.
+                      </span>
+                    ) : (
+                      allowedDomains.map((dom) => (
+                        <span
+                          key={dom}
+                          className="inline-flex items-center gap-2 rounded-full border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-1.5 text-sm font-code text-[#1C1E1C]"
+                        >
+                          <span>@{dom}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveDomain(dom)}
+                            disabled={domainBusy || allowedDomains.length <= 1}
+                            title={
+                              allowedDomains.length <= 1
+                                ? "Debe quedar al menos un dominio autorizado"
+                                : `Quitar @${dom}`
+                            }
+                            className="text-xs font-sans text-[#6B716A] hover:text-[#7D222D] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+
+                  <form onSubmit={handleAddDomain} className="flex flex-col sm:flex-row gap-3 pt-1">
+                    <input
+                      type="text"
+                      value={newDomain}
+                      onChange={(e) => setNewDomain(e.target.value)}
+                      placeholder="Ej. estudio.com.ar"
+                      disabled={domainBusy}
+                      className="flex-1 rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                    />
+                    <button
+                      type="submit"
+                      disabled={domainBusy || !newDomain.trim()}
+                      className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0"
+                    >
+                      {domainBusy ? "Guardando..." : "Agregar dominio"}
+                    </button>
+                  </form>
+                </section>
+
                 <form
                   onSubmit={handleSendInvite}
                   className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
@@ -1836,9 +1966,19 @@ export default function App() {
                         required
                         value={inviteEmail}
                         onChange={(e) => setInviteEmail(e.target.value)}
-                        placeholder="abogado@estudio.com"
+                        placeholder={
+                          allowedDomains[0] ? `abogado@${allowedDomains[0]}` : "abogado@estudio.com"
+                        }
                         className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                       />
+                      {allowedDomains.length > 0 && (
+                        <p className="mt-1.5 text-xs text-[#565C55]">
+                          Dominios habilitados:{" "}
+                          <span className="font-code">
+                            {allowedDomains.map((d) => `@${d}`).join(", ")}
+                          </span>
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
