@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PQXX REQUIRED IMPORTED_TARGET libpqxx)
 find_package(OpenSSL REQUIRED)
+find_package(CURL REQUIRED)
 
 add_executable(boveda_server
     src/main.cpp
@@ -25,3 +26,9 @@ target_link_libraries(boveda_server PRIVATE
     pthread
 )
 
+target_link_libraries(boveda_server PRIVATE
+    PkgConfig::PQXX
+    OpenSSL::Crypto
+    CURL::libcurl
+    pthread
+)

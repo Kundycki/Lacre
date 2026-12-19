@@ -326,6 +326,13 @@ int main() {
     smtp_cfg.host = get_env_or("SMTP_HOST", "127.0.0.1");
     smtp_cfg.port = std::stoi(get_env_or("SMTP_PORT", "1025"));
     smtp_cfg.from = get_env_or("SMTP_FROM", "alertas@lacre.local");
+    smtp_cfg.user = get_env_or("SMTP_USER", "");
+    smtp_cfg.pass = get_env_or("SMTP_PASS", "");
+    smtp_cfg.use_tls = (get_env_or("SMTP_USE_TLS", "0") == "1");
+    if (is_prod && !smtp_cfg.use_tls) {
+        std::cerr << "[WARN] SMTP_USE_TLS=0 en modo production: el correo saldra sin cifrado TLS.\n";
+    }
+
 
     const int worker_interval_sec = std::max(5, std::stoi(get_env_or("ALERT_WORKER_INTERVAL_SEC", "60")));
     const int worker_window_hours = std::max(1, std::stoi(get_env_or("ALERT_WINDOW_HOURS", "48")));

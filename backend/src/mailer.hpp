@@ -7,7 +7,10 @@ namespace boveda::mailer {
 struct SmtpConfig {
     std::string host = "127.0.0.1";
     int port = 1025;
-    std::string from = "alertas@boveda.local";
+    std::string from = "alertas@lacre.local";
+    std::string user;
+    std::string pass;
+    bool use_tls = false;
 };
 
 void send_mail(

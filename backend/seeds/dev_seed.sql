@@ -1,0 +1,2 @@
+-- Datos de prueba exclusivos para desarrollo local (NO ejecutar en producción).
+-- Cargá acá tus INSERT de tenant/admin demo si los usás fuera de las migraciones.

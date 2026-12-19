@@ -1,11 +1,9 @@
 #include "mailer.hpp"
 
-#include <netdb.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#include <curl/curl.h>
 
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -13,54 +11,58 @@ namespace boveda::mailer {
 
 namespace {
 
-class SocketGuard {
-public:
-    explicit SocketGuard(int fd) : fd_(fd) {}
-    ~SocketGuard() {
-        if (fd_ >= 0) ::close(fd_);
-    }
-    int get() const { return fd_; }
-
-private:
-    int fd_;
+struct UploadContext {
+    std::string payload;
+    size_t offset = 0;
 };
 
-void send_all(int fd, const std::string& data) {
-    std::size_t sent = 0;
-    while (sent < data.size()) {
-        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
-        if (n <= 0) {
-            throw std::runtime_error("Error enviando datos al servidor SMTP");
-        }
-        sent += static_cast<std::size_t>(n);
+size_t read_payload_cb(char* ptr, size_t size, size_t nmemb, void* userp) {
+    auto* ctx = static_cast<UploadContext*>(userp);
+    const size_t max_bytes = size * nmemb;
+    if (ctx->offset >= ctx->payload.size() || max_bytes == 0) {
+        return 0;
     }
+    const size_t remaining = ctx->payload.size() - ctx->offset;
+    const size_t to_copy = remaining < max_bytes ? remaining : max_bytes;
+    std::memcpy(ptr, ctx->payload.data() + ctx->offset, to_copy);
+    ctx->offset += to_copy;
+    return to_copy;
 }
 
-std::string read_smtp_response(int fd) {
-    std::string full;
-    char buf[512];
-    while (true) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) {
-            throw std::runtime_error("Conexion SMTP cerrada inesperadamente");
+std::string sanitize_header(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (char c : value) {
+        if (c != '\r' && c != '\n') {
+            out.push_back(c);
         }
-        full.append(buf, static_cast<std::size_t>(n));
+    }
+    return out;
+}
 
-        // Verifica si la ultima linea completa termina el bloque SMTP ("XYZ ...")
-        if (full.size() >= 2 && full.substr(full.size() - 2) == "\r\n") {
-            const auto prev_crlf = full.rfind("\r\n", full.size() - 3);
-            const std::size_t line_start = (prev_crlf == std::string::npos) ? 0 : prev_crlf + 2;
-            if (full.size() - line_start >= 4 && full[line_start + 3] == ' ') {
-                return full;
+std::string normalize_crlf(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 32);
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') {
+                ++i;
             }
+            out += "\r\n";
+        } else if (text[i] == '\n') {
+            out += "\r\n";
+        } else {
+            out.push_back(text[i]);
         }
     }
+    return out;
 }
 
-void expect_code(const std::string& resp, const char* expected_prefix) {
-    if (resp.size() < 3 || resp.compare(0, 3, expected_prefix) != 0) {
-        throw std::runtime_error("Respuesta SMTP inesperada: " + resp);
-    }
+void ensure_curl_initialized() {
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
 }
 
 } // namespace
@@ -71,67 +73,65 @@ void send_mail(
     const std::string& subject,
     const std::string& body
 ) {
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    ensure_curl_initialized();
 
-    addrinfo* res = nullptr;
-    const std::string port_str = std::to_string(cfg.port);
-    if (::getaddrinfo(cfg.host.c_str(), port_str.c_str(), &hints, &res) != 0 || res == nullptr) {
-        throw std::runtime_error("No se pudo resolver SMTP host: " + cfg.host);
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        throw std::runtime_error("No se pudo inicializar libcurl para envio SMTP");
     }
 
-    int fd = -1;
-    for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
-        fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (fd < 0) continue;
+    const std::string clean_from = sanitize_header(cfg.from);
+    const std::string clean_to = sanitize_header(to);
+    const std::string clean_subject = sanitize_header(subject);
 
-        timeval tv{};
-        tv.tv_sec = 5;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
-            break;
-        }
-        ::close(fd);
-        fd = -1;
-    }
-    ::freeaddrinfo(res);
-
-    if (fd < 0) {
-        throw std::runtime_error("No se pudo conectar a Mailpit en " + cfg.host + ":" + port_str);
-    }
-
-    SocketGuard guard(fd);
-
-    expect_code(read_smtp_response(fd), "220");
-
-    send_all(fd, "HELO boveda.local\r\n");
-    expect_code(read_smtp_response(fd), "250");
-
-    send_all(fd, "MAIL FROM:<" + cfg.from + ">\r\n");
-    expect_code(read_smtp_response(fd), "250");
-
-    send_all(fd, "RCPT TO:<" + to + ">\r\n");
-    expect_code(read_smtp_response(fd), "250");
-
-    send_all(fd, "DATA\r\n");
-    expect_code(read_smtp_response(fd), "354");
-
-    const std::string message =
-        "From: Boveda Legal <" + cfg.from + ">\r\n"
-        "To: <" + to + ">\r\n"
-        "Subject: " + subject + "\r\n"
-        "MIME-Version: 1.0\r\n"
-        "Content-Type: text/plain; charset=UTF-8\r\n"
+    UploadContext ctx;
+    ctx.payload =
+        "To: " + clean_to + "\r\n" +
+        "From: " + clean_from + "\r\n" +
+        "Subject: " + clean_subject + "\r\n" +
+        "MIME-Version: 1.0\r\n" +
+        "Content-Type: text/plain; charset=UTF-8\r\n" +
         "\r\n" +
-        body + "\r\n.\r\n";
+        normalize_crlf(body) + "\r\n";
 
-    send_all(fd, message);
-    expect_code(read_smtp_response(fd), "250");
+    const bool implicit_tls = cfg.use_tls && cfg.port == 465;
+    const std::string scheme = implicit_tls ? "smtps://" : "smtp://";
+    const std::string url = scheme + cfg.host + ":" + std::to_string(cfg.port);
 
-    send_all(fd, "QUIT\r\n");
+    struct curl_slist* recipients = nullptr;
+    recipients = curl_slist_append(recipients, ("<" + clean_to + ">").c_str());
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_MAIL_FROM, ("<" + clean_from + ">").c_str());
+    curl_easy_setopt(curl, CURLOPT_MAIL_RCPT, recipients);
+    curl_easy_setopt(curl, CURLOPT_READFUNCTION, read_payload_cb);
+    curl_easy_setopt(curl, CURLOPT_READDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    if (cfg.use_tls) {
+        curl_easy_setopt(curl, CURLOPT_USE_SSL, static_cast<long>(CURLUSESSL_ALL));
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    }
+
+    if (!cfg.user.empty()) {
+        curl_easy_setopt(curl, CURLOPT_USERNAME, cfg.user.c_str());
+        curl_easy_setopt(curl, CURLOPT_PASSWORD, cfg.pass.c_str());
+    }
+
+    const CURLcode res = curl_easy_perform(curl);
+
+    curl_slist_free_all(recipients);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK) {
+        throw std::runtime_error(
+            std::string("Error SMTP (libcurl): ") + curl_easy_strerror(res)
+        );
+    }
 }
 
 } // namespace boveda::mailer

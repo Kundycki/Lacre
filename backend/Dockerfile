@@ -1,0 +1,38 @@
+FROM ubuntu:24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    pkg-config \
+    libpqxx-dev \
+    libssl-dev \
+    libcurl4-openssl-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build build -j
+
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpqxx-7.8t64 \
+    libssl3t64 \
+    libcurl4t64 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -r -u 10001 -m lacre
+WORKDIR /app
+COPY --from=builder /src/build/boveda_server /app/boveda_server
+
+RUN mkdir -p /app/vault_storage && chown -R lacre:lacre /app
+USER lacre
+
+EXPOSE 8080
+ENTRYPOINT ["/app/boveda_server"]
