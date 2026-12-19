@@ -48,6 +48,19 @@ static std::string trim_copy(const std::string& s) {
     return s.substr(start, end - start);
 }
 
+static std::string sanitize_filename_header(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c == '"' || c == '\\' || c == '\r' || c == '\n' || c < 0x20) {
+            out.push_back('_');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out.empty() ? "documento.bin" : out;
+}
+
 static bool is_valid_role(const std::string& role) {
     return role == "admin" || role == "lawyer";
 }
@@ -796,6 +809,154 @@ int main() {
         }
     );
 
+    CROW_ROUTE(app, "/team/invitations").methods(crow::HTTPMethod::GET)(
+        [conn_str, jwt_secret](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Permisos insuficientes: se requiere rol admin"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto rows = tx.exec(
+                    "SELECT id::text, email, role, expires_at::text, "
+                    "       COALESCE(accepted_at::text, ''), created_at::text "
+                    "FROM invitations "
+                    "ORDER BY created_at DESC"
+                );
+                tx.commit();
+
+                std::vector<crow::json::wvalue> items;
+                items.reserve(rows.size());
+                for (const auto& r : rows) {
+                    crow::json::wvalue item;
+                    item["id"] = r[0].as<std::string>();
+                    item["email"] = r[1].as<std::string>();
+                    item["role"] = r[2].as<std::string>();
+                    item["expires_at"] = r[3].as<std::string>();
+                    item["accepted_at"] = r[4].as<std::string>();
+                    item["created_at"] = r[5].as<std::string>();
+                    items.push_back(std::move(item));
+                }
+
+                crow::json::wvalue res;
+                res["count"] = static_cast<long long>(items.size());
+                res["invitations"] = std::move(items);
+                return crow::response(200, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(500, err);
+            }
+        }
+    );
+
+    CROW_ROUTE(app, "/team/invitations").methods(crow::HTTPMethod::POST)(
+        [conn_str, jwt_secret, smtp_cfg](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return crow::response(401, R"({"error":"Token Bearer ausente, invalido o expirado"})");
+            }
+            if (claims->role != "admin") {
+                return crow::response(403, R"({"error":"Solo administradores pueden invitar nuevos miembros"})");
+            }
+
+            auto body = crow::json::load(req.body);
+            if (!body || !body.has("email")) {
+                return crow::response(400, R"({"error":"Falta el campo email"})");
+            }
+
+            std::string email = trim_copy(std::string(body["email"].s()));
+            std::transform(email.begin(), email.end(), email.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const std::string role = body.has("role") ? std::string(body["role"].s()) : "lawyer";
+
+            if (!is_valid_role(role)) {
+                return crow::response(400, R"({"error":"Rol invalido: use 'admin' o 'lawyer'"})");
+            }
+
+            const std::string domain = extract_email_domain(email);
+            if (domain.empty()) {
+                return crow::response(400, R"({"error":"Formato de correo invalido"})");
+            }
+
+            try {
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto tenant_check = tx.exec_params1(
+                    "SELECT name, ($2 = ANY(allowed_domains)) FROM tenants WHERE id = $1::uuid",
+                    claims->tenant_id, domain
+                );
+                const std::string tenant_name = tenant_check[0].as<std::string>();
+                const bool domain_allowed = tenant_check[1].as<bool>();
+
+                if (!domain_allowed) {
+                    return crow::response(403, R"({"error":"El dominio del correo no esta autorizado para este estudio"})");
+                }
+
+                auto existing_user = tx.exec_params(
+                    "SELECT 1 FROM users WHERE lower(email) = lower($1)",
+                    email
+                );
+                if (!existing_user.empty()) {
+                    return crow::response(409, R"({"error":"Ya existe un usuario registrado con ese correo"})");
+                }
+
+                const std::string raw_token = generate_random_hex(32);
+                const std::string token_hash = boveda::crypto::sha256_hex(raw_token);
+
+                // Nota: si en 005_invitations.sql la columna se llama created_by en vez de invited_by, cambiala aca.
+                auto inserted = tx.exec_params1(
+                    "INSERT INTO invitations (tenant_id, email, role, token_hash, invited_by, expires_at) "
+                    "VALUES ($1::uuid, lower($2), $3, $4, $5::uuid, now() + INTERVAL '48 hours') "
+                    "RETURNING id::text, expires_at::text",
+                    claims->tenant_id, email, role, token_hash, claims->user_id
+                );
+
+                const std::string inv_id = inserted[0].as<std::string>();
+                const std::string expires_at = inserted[1].as<std::string>();
+
+                const std::string frontend_url = get_env_or("FRONTEND_URL", "http://localhost:5173");
+                const std::string invite_link = frontend_url + "/?invite=" + raw_token;
+
+                const std::string mail_body =
+                    "Fuiste invitado a unirte a " + tenant_name + " en Lacre.\r\n\r\n"
+                    "Rol asignado: " + role + "\r\n"
+                    "Activa tu cuenta desde el siguiente enlace (valido por 48 horas, un solo uso):\r\n" +
+                    invite_link + "\r\n";
+
+                boveda::mailer::send_mail(
+                    smtp_cfg,
+                    email,
+                    "[Lacre] Invitacion a " + tenant_name,
+                    mail_body
+                );
+
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "invitation.created", "invitation", inv_id);
+                tx.commit();
+
+                crow::json::wvalue res;
+                res["id"] = inv_id;
+                res["email"] = email;
+                res["role"] = role;
+                res["expires_at"] = expires_at;
+                return crow::response(201, res);
+            } catch (const std::exception& ex) {
+                crow::json::wvalue err;
+                err["error"] = ex.what();
+                return crow::response(400, err);
+            }
+        }
+    );
+
     CROW_ROUTE(app, "/admin/allowed-domains").methods(crow::HTTPMethod::GET)(
         [conn_str, jwt_secret](const crow::request& req) {
             const auto claims = require_auth(req, jwt_secret);
@@ -1535,7 +1696,7 @@ int main() {
                 }
 
                 auto rows = tx.exec_params(
-                    "SELECT d.id::text, d.filename, d.mime_type, d.size_bytes, d.sha256_plaintext, "
+                    "SELECT d.id::text, d.original_name, d.mime_type, d.size_bytes, d.sha256_hex, "
                     "       d.created_at::text, COALESCE(d.uploaded_by::text, ''), COALESCE(u.email, ''), COALESCE(u.full_name, '') "
                     "FROM documents d "
                     "LEFT JOIN users u ON u.id = d.uploaded_by "
@@ -1731,7 +1892,7 @@ int main() {
 
                 crow::response res(200);
                 res.set_header("Content-Type", mime_type);
-                res.set_header("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+                res.set_header("Content-Disposition", "attachment; filename=\"" + sanitize_filename_header(filename) + "\"");
                 res.set_header("X-Document-SHA256", actual_sha256);
                 res.body.assign(reinterpret_cast<const char*>(plaintext.data()), plaintext.size());
                 return res;
@@ -2032,7 +2193,7 @@ int main() {
                     "             END "
                     "           WHEN 'document' THEN "
                     "             CASE WHEN d.id IS NOT NULL "
-                    "                  THEN d.filename || COALESCE(' — ' || dc.title, '') "
+                    "                  THEN d.original_name || COALESCE(' — ' || dc.title, '') "
                     "                  ELSE 'Documento eliminado' END "
                     "           WHEN 'deadline' THEN "
                     "             CASE WHEN dl.id IS NOT NULL "

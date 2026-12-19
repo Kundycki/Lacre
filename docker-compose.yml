@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: boveda_pg
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-boveda_db}
+      POSTGRES_USER: ${POSTGRES_USER:-boveda_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-boveda_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-boveda_user} -d $${POSTGRES_DB:-boveda_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: lacre_backend
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: "host=postgres port=5432 dbname=${POSTGRES_DB:-boveda_db} user=${APP_DB_USER:-boveda_app} password=${APP_DB_PASSWORD:-boveda_app_dev_password}"
+      VAULT_DIR: /app/vault_storage
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+    volumes:
+      - lacre_vault_data:/app/vault_storage
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://127.0.0.1:8080}
+    container_name: lacre_frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: boveda_mailpit
+    profiles: ["dev"]
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+
+volumes:
+  pg_data:
+  lacre_vault_data:

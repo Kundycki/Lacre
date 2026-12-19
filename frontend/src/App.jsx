@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8080";
 
@@ -38,6 +38,53 @@ function getInitials(fullName, email) {
   return "LA";
 }
 
+function safeHeaderFilename(rawName) {
+  const fallback = `documento_${Date.now()}.bin`;
+  const clean = (rawName || fallback)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\x20-\x7E]/g, "_")
+    .replace(/[\\/:*?"<>|\r\n]/g, "_")
+    .trim();
+  return clean || fallback;
+}
+
+async function parseJsonSafe(res) {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: `Respuesta inesperada del servidor (HTTP ${res.status}).` };
+  }
+}
+
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback para contextos HTTP en red local
+    }
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function compressImageToDataUrl(file, targetSize = 256) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -54,7 +101,6 @@ function compressImageToDataUrl(file, targetSize = 256) {
           reject(new Error("No se pudo procesar la imagen en el navegador."));
           return;
         }
-        // Recorte cuadrado centrado
         const side = Math.min(img.width, img.height);
         const sx = (img.width - side) / 2;
         const sy = (img.height - side) / 2;
@@ -66,6 +112,50 @@ function compressImageToDataUrl(file, targetSize = 256) {
     };
     reader.readAsDataURL(file);
   });
+}
+
+// --- Iconos SVG inline (sin dependencias externas) ---
+function MenuIcon({ className = "h-6 w-6" }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+      <path d="M4 7h16M4 12h16M4 17h16" />
+    </svg>
+  );
+}
+
+function CloseIcon({ className = "h-5 w-5" }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+      <path d="M6 6l12 12M18 6L6 18" />
+    </svg>
+  );
+}
+
+function UploadIcon({ className = "h-4 w-4" }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 16V4m0 0l-4 4m4-4l4 4" />
+      <path d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" />
+    </svg>
+  );
+}
+
+function CameraIcon({ className = "h-4 w-4" }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 8a2 2 0 012-2h2l1.5-2h5L16 6h2a2 2 0 012 2v10a2 2 0 01-2 2H6a2 2 0 01-2-2V8z" />
+      <circle cx="12" cy="13" r="3.5" />
+    </svg>
+  );
+}
+
+function SearchIcon({ className = "h-4 w-4" }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+      <circle cx="11" cy="11" r="7" />
+      <path d="M20 20l-3.5-3.5" />
+    </svg>
+  );
 }
 
 function UserAvatar({ name, email, avatarData, size = "md", dark = false }) {
@@ -147,14 +237,21 @@ const AUDIT_ACTION_META = {
   "deadline.alert_sent": { label: "Alerta de plazo enviada", critical: false },
   "tenant.domain_added": { label: "Dominio autorizado agregado", critical: false },
   "tenant.domain_removed": { label: "Dominio autorizado eliminado", critical: true },
-  "user.invited": { label: "Invitación enviada", critical: false },
+  "invitation.created": { label: "Invitación enviada", critical: false },
   "user.activated": { label: "Cuenta activada", critical: false },
   "user.password_changed": { label: "Contraseña cambiada", critical: false },
   "user.profile_updated": { label: "Perfil actualizado", critical: false },
   "user.registered": { label: "Usuario registrado", critical: false },
 };
 
+function getAuditActionMeta(action) {
+  if (AUDIT_ACTION_META[action]) return AUDIT_ACTION_META[action];
+  if (action === "user.invited") return { label: "Invitación enviada", critical: false };
+  return { label: action || "Evento", critical: false };
+}
+
 const AUDIT_PAGE_SIZE = 20;
+const EMPTY_AUDIT_FILTERS = { action: "", actor_id: "", from: "", to: "" };
 
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem("lacre_token") || "");
@@ -171,12 +268,16 @@ export default function App() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [showAuthPassword, setShowAuthPassword] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState("");
   const [authNotice, setAuthNotice] = useState("");
 
-  // Navegación y mensajes del dashboard
+  // Navegación, responsive y mensajes del dashboard
   const [activeTab, setActiveTab] = useState("cases");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [showNewCaseFormMobile, setShowNewCaseFormMobile] = useState(false);
+  const [showNewDeadlineFormMobile, setShowNewDeadlineFormMobile] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
 
@@ -202,14 +303,17 @@ export default function App() {
 
   // Expedientes, documentos y permisos
   const [cases, setCases] = useState([]);
+  const [caseSearch, setCaseSearch] = useState("");
   const [selectedCase, setSelectedCase] = useState(null);
   const [documents, setDocuments] = useState([]);
   const [casePermissions, setCasePermissions] = useState([]);
   const [newCaseTitle, setNewCaseTitle] = useState("");
   const [newCaseRef, setNewCaseRef] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [replacingDocId, setReplacingDocId] = useState("");
-  
+
+  // Auditoría SHA-256
   const [auditLogs, setAuditLogs] = useState([]);
   const [auditTotal, setAuditTotal] = useState(0);
   const [auditOffset, setAuditOffset] = useState(0);
@@ -218,9 +322,12 @@ export default function App() {
   const [auditActorId, setAuditActorId] = useState("");
   const [auditFrom, setAuditFrom] = useState("");
   const [auditTo, setAuditTo] = useState("");
+  const [appliedAuditFilters, setAppliedAuditFilters] = useState(EMPTY_AUDIT_FILTERS);
   const [copiedHashId, setCopiedHashId] = useState(null);
   const [copiedDocHashId, setCopiedDocHashId] = useState(null);
-  
+  const [auditResult, setAuditResult] = useState(null);
+  const [auditLoading, setAuditLoading] = useState(false);
+
   // Formulario de permiso sobre expediente
   const [permGranteeId, setPermGranteeId] = useState("");
   const [permLevel, setPermLevel] = useState("viewer");
@@ -236,19 +343,43 @@ export default function App() {
 
   // Plazos procesales
   const [deadlines, setDeadlines] = useState([]);
+  const [deadlineFilter, setDeadlineFilter] = useState("all");
   const [dlCaseId, setDlCaseId] = useState("");
   const [dlTitle, setDlTitle] = useState("");
   const [dlDueAt, setDlDueAt] = useState("");
   const [dispatching, setDispatching] = useState(false);
 
-  // Auditoría SHA-256
-  const [auditResult, setAuditResult] = useState(null);
-  const [auditLoading, setAuditLoading] = useState(false);
+  // Refs para scroll suave en móvil
+  const caseDetailRef = useRef(null);
+  const emergencyFormRef = useRef(null);
 
   const clearFeedback = () => {
     setErrorMsg("");
     setSuccessMsg("");
   };
+
+  const navigateToTab = (tabId) => {
+    clearFeedback();
+    setActiveTab(tabId);
+    setMobileMenuOpen(false);
+  };
+
+  // Bloqueo de scroll y tecla Escape cuando el drawer móvil está abierto
+  useEffect(() => {
+    if (!mobileMenuOpen) {
+      document.body.style.overflow = "";
+      return;
+    }
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setMobileMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = "";
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   const handleLogout = useCallback((reason = "") => {
     localStorage.removeItem("lacre_token");
@@ -257,6 +388,8 @@ export default function App() {
     setToken("");
     setRole("");
     setUserEmail("");
+    setActiveTab("cases");
+    setMobileMenuOpen(false);
     setAccountInfo(null);
     setProfileName("");
     setProfileAvatar("");
@@ -264,13 +397,24 @@ export default function App() {
     setAllowedDomains([]);
     setNewDomain("");
     setCases([]);
+    setCaseSearch("");
     setSelectedCase(null);
     setDocuments([]);
     setCasePermissions([]);
     setAdminDirectory([]);
     setDeadlines([]);
+    setAuditLogs([]);
+    setAuditTotal(0);
+    setAuditOffset(0);
+    setAuditAction("");
+    setAuditActorId("");
+    setAuditFrom("");
+    setAuditTo("");
+    setAppliedAuditFilters(EMPTY_AUDIT_FILTERS);
     setAuditResult(null);
     setInvitations([]);
+    setErrorMsg("");
+    setSuccessMsg("");
     if (reason) setAuthError(reason);
   }, []);
 
@@ -292,7 +436,7 @@ export default function App() {
   const loadAccount = useCallback(async () => {
     try {
       const res = await authFetch("/account/me");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo cargar la cuenta");
       setAccountInfo(data);
       setProfileName(data.full_name || "");
@@ -309,7 +453,7 @@ export default function App() {
   const loadTeamMembers = useCallback(async () => {
     try {
       const res = await authFetch("/team/members");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo cargar el equipo");
       setTeamMembers(data.members || []);
     } catch (err) {
@@ -320,7 +464,7 @@ export default function App() {
   const loadCases = useCallback(async () => {
     try {
       const res = await authFetch("/cases");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudieron cargar los expedientes");
       const list = data.cases || [];
       setCases(list);
@@ -344,7 +488,7 @@ export default function App() {
       }
       try {
         const res = await authFetch(`/cases/${caseId}/documents`);
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "No se pudieron cargar los documentos");
         setDocuments(data.documents || []);
       } catch (err) {
@@ -362,7 +506,7 @@ export default function App() {
       }
       try {
         const res = await authFetch(`/cases/${caseObj.id}/permissions`);
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "No se pudieron cargar los permisos");
         setCasePermissions(data.permissions || []);
       } catch (err) {
@@ -375,7 +519,7 @@ export default function App() {
   const loadDeadlines = useCallback(async () => {
     try {
       const res = await authFetch("/deadlines");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudieron cargar los plazos");
       setDeadlines(data.deadlines || []);
     } catch (err) {
@@ -387,7 +531,7 @@ export default function App() {
     if (role !== "admin") return;
     try {
       const res = await authFetch("/team/invitations");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudieron cargar las invitaciones");
       setInvitations(data.invitations || []);
     } catch (err) {
@@ -399,7 +543,7 @@ export default function App() {
     if (role !== "admin") return;
     try {
       const res = await authFetch("/admin/allowed-domains");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudieron cargar los dominios autorizados");
       setAllowedDomains(data.domains || []);
     } catch (err) {
@@ -411,13 +555,43 @@ export default function App() {
     if (role !== "admin") return;
     try {
       const res = await authFetch("/admin/cases/directory");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo cargar el directorio de emergencia");
       setAdminDirectory(data.cases || []);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
   }, [authFetch, role]);
+
+  const loadAuditLogs = useCallback(
+    async (nextOffset = 0, filters = appliedAuditFilters) => {
+      if (role !== "admin") return;
+      setAuditLogsLoading(true);
+      try {
+        const params = new URLSearchParams({
+          limit: String(AUDIT_PAGE_SIZE),
+          offset: String(nextOffset),
+        });
+        if (filters.action) params.set("action", filters.action);
+        if (filters.actor_id) params.set("actor_id", filters.actor_id);
+        if (filters.from) params.set("from", filters.from);
+        if (filters.to) params.set("to", filters.to);
+
+        const res = await authFetch(`/audit/logs?${params.toString()}`);
+        const data = await parseJsonSafe(res);
+        if (!res.ok) throw new Error(data.error || "No se pudo cargar el historial de auditoría");
+
+        setAuditLogs(data.logs || []);
+        setAuditTotal(data.total || 0);
+        setAuditOffset(data.offset || 0);
+      } catch (err) {
+        if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+      } finally {
+        setAuditLogsLoading(false);
+      }
+    },
+    [authFetch, role, appliedAuditFilters]
+  );
 
   useEffect(() => {
     if (!token) return;
@@ -452,6 +626,46 @@ export default function App() {
     }
   }, [token, selectedCase, loadDocuments, loadCasePermissions]);
 
+  useEffect(() => {
+    if (token && role === "admin" && activeTab === "audit") {
+      loadAuditLogs(0, appliedAuditFilters);
+    }
+  }, [token, role, activeTab, appliedAuditFilters, loadAuditLogs]);
+
+  // --- Derivados y filtros en memoria ---
+  const filteredCases = useMemo(() => {
+    const q = caseSearch.trim().toLowerCase();
+    if (!q) return cases;
+    return cases.filter((c) => {
+      const haystack = [c.title, c.reference_code, c.owner_name, c.owner_email]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [cases, caseSearch]);
+
+  const urgentDeadlinesCount = useMemo(() => {
+    const cutoff = Date.now() + 48 * 60 * 60 * 1000;
+    return deadlines.filter((dl) => {
+      if (dl.status === "completed") return false;
+      const due = new Date(dl.due_at).getTime();
+      return !Number.isNaN(due) && due <= cutoff;
+    }).length;
+  }, [deadlines]);
+
+  const filteredDeadlines = useMemo(() => {
+    const now = Date.now();
+    return deadlines.filter((dl) => {
+      const isCompleted = dl.status === "completed";
+      const isOverdue = !isCompleted && new Date(dl.due_at).getTime() < now;
+      if (deadlineFilter === "pending") return !isCompleted && !isOverdue;
+      if (deadlineFilter === "overdue") return isOverdue;
+      if (deadlineFilter === "completed") return isCompleted;
+      return true;
+    });
+  }, [deadlines, deadlineFilter]);
+
   // --- Handlers de autenticación ---
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -464,7 +678,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: email.trim(), password }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "Credenciales inválidas");
 
       localStorage.setItem("lacre_token", data.token);
@@ -474,6 +688,7 @@ export default function App() {
       setRole(data.role || "lawyer");
       setUserEmail(email.trim());
       setPassword("");
+      setShowAuthPassword(false);
     } catch (err) {
       setAuthError(err.message);
     } finally {
@@ -501,7 +716,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token: inviteToken, password }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo activar la invitación");
 
       window.history.replaceState({}, document.title, window.location.pathname);
@@ -509,6 +724,7 @@ export default function App() {
       setEmail(data.email || "");
       setPassword("");
       setConfirmPassword("");
+      setShowAuthPassword(false);
       setAuthNotice(`Cuenta activada para ${data.email}. Ya podés ingresar con tu contraseña.`);
     } catch (err) {
       setAuthError(err.message);
@@ -548,7 +764,7 @@ export default function App() {
           avatar_data: profileAvatar,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo actualizar el perfil");
 
       setAccountInfo((prev) =>
@@ -587,7 +803,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ current_password: currentPw, new_password: newPw }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo actualizar la contraseña");
       setCurrentPw("");
       setNewPw("");
@@ -601,6 +817,15 @@ export default function App() {
   };
 
   // --- Handlers de expedientes, permisos y documentos ---
+  const handleSelectCase = (caseObj) => {
+    setSelectedCase(caseObj);
+    if (window.innerWidth < 1024 && caseDetailRef.current) {
+      setTimeout(() => {
+        caseDetailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+    }
+  };
+
   const handleCreateCase = async (e) => {
     e.preventDefault();
     clearFeedback();
@@ -614,10 +839,11 @@ export default function App() {
           reference_code: newCaseRef.trim(),
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "Error al crear expediente");
       setNewCaseTitle("");
       setNewCaseRef("");
+      setShowNewCaseFormMobile(false);
       setSuccessMsg(`Expediente "${data.title}" creado bajo tu titularidad exclusiva.`);
       await loadCases();
       if (role === "admin") await loadAdminDirectory();
@@ -637,7 +863,7 @@ export default function App() {
     clearFeedback();
     try {
       const res = await authFetch(`/cases/${caseObj.id}/close`, { method: "PATCH" });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo cerrar el expediente");
       setSuccessMsg(`Expediente "${caseObj.title}" cerrado.`);
       await loadCases();
@@ -667,7 +893,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo otorgar el permiso");
 
       setPermGranteeId("");
@@ -689,7 +915,7 @@ export default function App() {
       const res = await authFetch(`/cases/${selectedCase.id}/permissions/${permId}`, {
         method: "DELETE",
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo revocar el permiso");
       setSuccessMsg("Permiso revocado inmediatamente.");
       await loadCasePermissions(selectedCase);
@@ -698,9 +924,7 @@ export default function App() {
     }
   };
 
-  const handleUploadDocument = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
+  const uploadFileToSelectedCase = async (file) => {
     if (!file || !selectedCase) return;
     clearFeedback();
     setUploading(true);
@@ -708,20 +932,34 @@ export default function App() {
       const res = await authFetch(`/cases/${selectedCase.id}/documents`, {
         method: "POST",
         headers: {
-          "X-Filename": file.name,
+          "X-Filename": safeHeaderFilename(file.name),
           "Content-Type": file.type || "application/octet-stream",
         },
         body: file,
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "Error al cifrar y subir documento");
-      setSuccessMsg(`"${data.filename}" cifrado con AES-256-GCM y guardado en la bóveda.`);
+      setSuccessMsg(`"${data.filename || file.name}" cifrado con AES-256-GCM y guardado en la bóveda.`);
       await loadDocuments(selectedCase.id);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleUploadDocument = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    await uploadFileToSelectedCase(file);
+  };
+
+  const handleDropDocument = async (e) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    if (!canUploadSelected || uploading) return;
+    const file = e.dataTransfer.files?.[0];
+    await uploadFileToSelectedCase(file);
   };
 
   const handleReplaceDocument = async (doc, e) => {
@@ -734,14 +972,14 @@ export default function App() {
       const res = await authFetch(`/documents/${doc.id}`, {
         method: "PUT",
         headers: {
-          "X-Filename": file.name,
+          "X-Filename": safeHeaderFilename(file.name),
           "Content-Type": file.type || "application/octet-stream",
         },
         body: file,
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo reemplazar el documento");
-      setSuccessMsg(`Documento actualizado a "${data.filename}" y registrado en auditoría.`);
+      setSuccessMsg(`Documento actualizado a "${data.filename || file.name}" y registrado en auditoría.`);
       await loadDocuments(selectedCase.id);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
@@ -751,15 +989,16 @@ export default function App() {
   };
 
   const handleDeleteDocument = async (doc) => {
-    if (!window.confirm(`¿Eliminar "${doc.filename}" de la bóveda? Quedará constancia en auditoría.`)) {
+    const docName = doc.filename || doc.original_name || "este documento";
+    if (!window.confirm(`¿Eliminar "${docName}" de la bóveda? Quedará constancia en auditoría.`)) {
       return;
     }
     clearFeedback();
     try {
       const res = await authFetch(`/documents/${doc.id}`, { method: "DELETE" });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo eliminar el documento");
-      setSuccessMsg(`"${doc.filename}" eliminado y sellado en auditoría.`);
+      setSuccessMsg(`"${docName}" eliminado y sellado en auditoría.`);
       await loadDocuments(selectedCase.id);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
@@ -771,14 +1010,14 @@ export default function App() {
     try {
       const res = await authFetch(`/documents/${doc.id}`);
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
+        const data = await parseJsonSafe(res);
         throw new Error(data.error || "No se pudo descargar el documento");
       }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = doc.filename || "documento";
+      a.download = doc.filename || doc.original_name || "documento";
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -789,6 +1028,14 @@ export default function App() {
   };
 
   // --- Handlers de Break-Glass (Modo Emergencia) ---
+  const handleStartEmergency = (caseId) => {
+    setEmergencyCaseId(caseId);
+    setEmergencyReason("");
+    setTimeout(() => {
+      emergencyFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 50);
+  };
+
   const handleActivateEmergency = async (e) => {
     e.preventDefault();
     if (!emergencyCaseId) return;
@@ -804,7 +1051,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: emergencyReason.trim(), hours: 24 }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo activar el Modo Emergencia");
 
       setEmergencyCaseId("");
@@ -812,9 +1059,7 @@ export default function App() {
       setSuccessMsg(
         `Modo Emergencia activado por 24 horas. Se notificó automáticamente por correo a ${data.notified_owner}.`
       );
-      await loadAdminDirectory();
-      await loadCases();
-      await loadDeadlines();
+      await Promise.all([loadAdminDirectory(), loadCases(), loadDeadlines()]);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     } finally {
@@ -826,12 +1071,10 @@ export default function App() {
     clearFeedback();
     try {
       const res = await authFetch(`/cases/${caseId}/emergency-access/end`, { method: "POST" });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo finalizar el Modo Emergencia");
       setSuccessMsg("Acceso de emergencia finalizado y registrado en auditoría.");
-      await loadAdminDirectory();
-      await loadCases();
-      await loadDeadlines();
+      await Promise.all([loadAdminDirectory(), loadCases(), loadDeadlines()]);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
@@ -849,10 +1092,11 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: dlTitle.trim(), due_at: isoDate }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "Error al crear plazo");
       setDlTitle("");
       setDlDueAt("");
+      setShowNewDeadlineFormMobile(false);
       setSuccessMsg(`Plazo "${data.title}" agendado.`);
       await loadDeadlines();
     } catch (err) {
@@ -864,7 +1108,7 @@ export default function App() {
     clearFeedback();
     try {
       const res = await authFetch(`/deadlines/${id}/complete`, { method: "PATCH" });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo marcar como cumplido");
       setSuccessMsg("Plazo marcado como cumplido.");
       await loadDeadlines();
@@ -882,7 +1126,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ hours: 48 }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "Error al despachar alertas");
       setSuccessMsg(
         `Despacho manual completado: ${data.alerts_sent} alerta(s) enviadas en la ventana de ${data.window_hours} horas.`
@@ -894,29 +1138,30 @@ export default function App() {
       setDispatching(false);
     }
   };
-  
+
   const handleCopyHash = async (log) => {
-    try {
-      await navigator.clipboard.writeText(log.entry_hash);
-      setCopiedHashId(log.id);
-      setTimeout(() => {
-        setCopiedHashId((prev) => (prev === log.id ? null : prev));
-      }, 1800);
-    } catch {
+    const ok = await copyTextToClipboard(log.entry_hash || "");
+    if (!ok) {
       setErrorMsg("No se pudo copiar el sello digital al portapapeles.");
+      return;
     }
+    setCopiedHashId(log.id);
+    setTimeout(() => {
+      setCopiedHashId((prev) => (prev === log.id ? null : prev));
+    }, 1800);
   };
 
   const handleCopyDocHash = async (doc) => {
-    try {
-      await navigator.clipboard.writeText(doc.sha256);
-      setCopiedDocHashId(doc.id);
-      setTimeout(() => {
-        setCopiedDocHashId((prev) => (prev === doc.id ? null : prev));
-      }, 1800);
-    } catch {
+    const hash = doc.sha256 || doc.sha256_hex || "";
+    const ok = await copyTextToClipboard(hash);
+    if (!ok) {
       setErrorMsg("No se pudo copiar el sello digital al portapapeles.");
+      return;
     }
+    setCopiedDocHashId(doc.id);
+    setTimeout(() => {
+      setCopiedDocHashId((prev) => (prev === doc.id ? null : prev));
+    }, 1800);
   };
 
   const handleVerifyAudit = async () => {
@@ -924,7 +1169,7 @@ export default function App() {
     setAuditLoading(true);
     try {
       const res = await authFetch("/audit/verify");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (res.status === 200 || res.status === 409) {
         setAuditResult({ status: res.status, ...data });
       } else {
@@ -936,48 +1181,24 @@ export default function App() {
       setAuditLoading(false);
     }
   };
-    const loadAuditLogs = useCallback(
-    async (nextOffset = 0, overrides = null) => {
-      if (role !== "admin") return;
-      setAuditLogsLoading(true);
-      try {
-        const filters = overrides || {
-          action: auditAction,
-          actor_id: auditActorId,
-          from: auditFrom,
-          to: auditTo,
-        };
-        const params = new URLSearchParams({
-          limit: String(AUDIT_PAGE_SIZE),
-          offset: String(nextOffset),
-        });
-        if (filters.action) params.set("action", filters.action);
-        if (filters.actor_id) params.set("actor_id", filters.actor_id);
-        if (filters.from) params.set("from", filters.from);
-        if (filters.to) params.set("to", filters.to);
 
-        const res = await authFetch(`/audit/logs?${params.toString()}`);
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "No se pudo cargar el historial de auditoría");
+  const handleApplyAuditFilters = (e) => {
+    e.preventDefault();
+    setAppliedAuditFilters({
+      action: auditAction,
+      actor_id: auditActorId,
+      from: auditFrom,
+      to: auditTo,
+    });
+  };
 
-        setAuditLogs(data.logs || []);
-        setAuditTotal(data.total || 0);
-        setAuditOffset(data.offset || 0);
-      } catch (err) {
-        if (err.message !== "Sesión expirada") setErrorMsg(err.message);
-      } finally {
-        setAuditLogsLoading(false);
-      }
-    },
-    [authFetch, role, auditAction, auditActorId, auditFrom, auditTo]
-  );
-
-  useEffect(() => {
-    if (token && role === "admin" && activeTab === "audit") {
-      loadAuditLogs(0);
-    }
-  }, [token, role, activeTab, loadAuditLogs]);
-  
+  const handleClearAuditFilters = () => {
+    setAuditAction("");
+    setAuditActorId("");
+    setAuditFrom("");
+    setAuditTo("");
+    setAppliedAuditFilters(EMPTY_AUDIT_FILTERS);
+  };
 
   const handleAddDomain = async (e) => {
     e.preventDefault();
@@ -991,7 +1212,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ domain: clean }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo agregar el dominio");
       setAllowedDomains(data.domains || []);
       setNewDomain("");
@@ -1018,7 +1239,7 @@ export default function App() {
         `/admin/allowed-domains?domain=${encodeURIComponent(domain)}`,
         { method: "DELETE" }
       );
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo quitar el dominio");
       setAllowedDomains(data.domains || []);
       setSuccessMsg(`Dominio @${domain} eliminado y registrado en auditoría.`);
@@ -1040,7 +1261,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: inviteEmail.trim(), role: inviteRole }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo enviar la invitación");
       setInviteEmail("");
       setSuccessMsg(`Invitación enviada a ${data.email} (rol ${data.role}).`);
@@ -1059,7 +1280,7 @@ export default function App() {
     const isInviteMode = Boolean(inviteToken);
 
     return (
-      <div className="relative min-h-screen overflow-hidden bg-[#111513] text-[#F7F6F2] flex items-center justify-center p-6">
+      <div className="relative min-h-screen overflow-hidden bg-[#111513] text-[#F7F6F2] flex items-center justify-center p-4 sm:p-6">
         {/* Halos ambientales detrás del vidrio */}
         <div
           aria-hidden="true"
@@ -1074,7 +1295,7 @@ export default function App() {
           className="pointer-events-none absolute inset-0 z-20 lacre-noise"
         />
 
-        <div className="relative z-10 w-full max-w-md rounded-2xl border border-[#C2A66B]/25 bg-[#161B18]/75 backdrop-blur-xl shadow-2xl p-8 sm:p-10">
+        <div className="relative z-10 w-full max-w-md rounded-2xl border border-[#C2A66B]/25 bg-[#161B18]/75 backdrop-blur-xl shadow-2xl p-6 sm:p-10">
           <div className="mb-8">
             <p className="text-xs uppercase tracking-[0.22em] text-[#C2A66B] font-medium">
               Bóveda Documental Jurídica
@@ -1105,13 +1326,23 @@ export default function App() {
           {isInviteMode ? (
             <form onSubmit={handleAcceptInvite} className="space-y-5">
               <div>
-                <label className="block text-sm font-medium text-[#DDE2DC] mb-2">
-                  Nueva contraseña (mínimo 10 caracteres)
-                </label>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="block text-sm font-medium text-[#DDE2DC]">
+                    Nueva contraseña (mínimo 10 caracteres)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthPassword((v) => !v)}
+                    className="text-xs text-[#C2A66B] hover:text-[#D8BF87] cursor-pointer"
+                  >
+                    {showAuthPassword ? "Ocultar" : "Mostrar"}
+                  </button>
+                </div>
                 <input
-                  type="password"
+                  type={showAuthPassword ? "text" : "password"}
                   required
                   minLength={10}
+                  autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••••••"
@@ -1124,9 +1355,10 @@ export default function App() {
                   Confirmar contraseña
                 </label>
                 <input
-                  type="password"
+                  type={showAuthPassword ? "text" : "password"}
                   required
                   minLength={10}
+                  autoComplete="new-password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="••••••••••••"
@@ -1137,7 +1369,7 @@ export default function App() {
               <button
                 type="submit"
                 disabled={authLoading}
-                className="w-full rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] font-medium text-base py-3.5 transition-colors cursor-pointer"
+                className="w-full min-h-[48px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] font-medium text-base py-3.5 transition-colors cursor-pointer"
               >
                 {authLoading ? "Activando cuenta..." : "Activar cuenta en Lacre"}
               </button>
@@ -1149,7 +1381,7 @@ export default function App() {
                   setInviteToken("");
                   setAuthError("");
                 }}
-                className="w-full text-sm text-[#C2A66B] hover:text-[#D8BF87] py-1 cursor-pointer"
+                className="w-full text-sm text-[#C2A66B] hover:text-[#D8BF87] py-1.5 cursor-pointer"
               >
                 Volver al inicio de sesión
               </button>
@@ -1163,6 +1395,7 @@ export default function App() {
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="nombre@estudio.com"
@@ -1171,12 +1404,22 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-[#DDE2DC] mb-2">
-                  Contraseña
-                </label>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="block text-sm font-medium text-[#DDE2DC]">
+                    Contraseña
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthPassword((v) => !v)}
+                    className="text-xs text-[#C2A66B] hover:text-[#D8BF87] cursor-pointer"
+                  >
+                    {showAuthPassword ? "Ocultar" : "Mostrar"}
+                  </button>
+                </div>
                 <input
-                  type="password"
+                  type={showAuthPassword ? "text" : "password"}
                   required
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••••••"
@@ -1187,7 +1430,7 @@ export default function App() {
               <button
                 type="submit"
                 disabled={authLoading}
-                className="w-full rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] font-medium text-base py-3.5 transition-colors cursor-pointer"
+                className="w-full min-h-[48px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] font-medium text-base py-3.5 transition-colors cursor-pointer"
               >
                 {authLoading ? "Verificando credenciales..." : "Ingresar a la bóveda"}
               </button>
@@ -1207,7 +1450,7 @@ export default function App() {
   // ============================================================================
   const navItems = [
     { id: "cases", label: "Expedientes y documentos" },
-    { id: "deadlines", label: "Plazos procesales" },
+    { id: "deadlines", label: "Plazos procesales", badge: urgentDeadlinesCount },
     { id: "team", label: role === "admin" ? "Equipo e invitaciones" : "Equipo del estudio" },
     ...(role === "admin"
       ? [
@@ -1217,6 +1460,11 @@ export default function App() {
       : []),
   ];
 
+  const activeSectionTitle =
+    activeTab === "account"
+      ? "Mi cuenta"
+      : navItems.find((item) => item.id === activeTab)?.label || "Lacre";
+
   const otherMembers = teamMembers.filter((m) => !m.is_self);
   const writableCases = cases.filter((c) => c.access_level !== "viewer");
   const canUploadSelected =
@@ -1225,19 +1473,83 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-[#F7F6F2] text-[#1C1E1C]">
-      {/* Sidebar fija a la pantalla en escritorio */}
-      <aside className="w-full md:w-72 shrink-0 bg-[#121614] text-[#F7F6F2] flex flex-col justify-between border-b md:border-b-0 md:border-r border-white/10 md:sticky md:top-0 md:h-screen md:overflow-y-auto">
-        <div className="p-6">
-          <div className="pb-5 border-b border-white/10">
-            <p className="text-xs uppercase tracking-[0.22em] text-[#C2A66B]">
-              Bóveda Jurídica
-            </p>
-            <h1 className="font-editorial text-4xl font-medium tracking-tight text-[#F7F6F2] mt-1">
-              Lacre
-            </h1>
+      {/* Barra superior fija en móvil (Drawer hamburguesa) */}
+      <header className="md:hidden sticky top-0 z-30 flex items-center justify-between gap-3 bg-[#121614] text-[#F7F6F2] px-4 py-3 border-b border-white/10 shadow-sm">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Abrir menú de navegación"
+            aria-expanded={mobileMenuOpen}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/15 bg-white/[0.05] text-[#F7F6F2] active:bg-white/[0.12] cursor-pointer shrink-0"
+          >
+            <MenuIcon className="h-5 w-5" />
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="font-editorial text-2xl leading-none font-medium text-[#F7F6F2]">
+                Lacre
+              </span>
+              {urgentDeadlinesCount > 0 && activeTab !== "deadlines" && (
+                <span className="inline-flex h-2 w-2 rounded-full bg-[#C2A66B]" title="Plazos urgentes" />
+              )}
+            </div>
+            <p className="text-xs text-[#C5CCC4] truncate mt-0.5">{activeSectionTitle}</p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => navigateToTab("account")}
+          aria-label="Ir a Mi cuenta"
+          className="shrink-0 rounded-full ring-2 ring-transparent focus:ring-[#C2A66B]/60 cursor-pointer"
+        >
+          <UserAvatar
+            name={accountInfo?.full_name}
+            email={userEmail}
+            avatarData={accountInfo?.avatar_data}
+            size="sm"
+            dark
+          />
+        </button>
+      </header>
+
+      {/* Backdrop del drawer en móvil */}
+      {mobileMenuOpen && (
+        <div
+          aria-hidden="true"
+          onClick={() => setMobileMenuOpen(false)}
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs md:hidden"
+        />
+      )}
+
+      {/* Sidebar: Drawer deslizable en móvil, fija en escritorio */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-[82vw] max-w-xs md:w-72 shrink-0 bg-[#121614] text-[#F7F6F2] flex flex-col justify-between border-r border-white/10 transition-transform duration-200 ease-out md:sticky md:top-0 md:h-screen md:translate-x-0 overflow-y-auto ${
+          mobileMenuOpen ? "translate-x-0 shadow-2xl" : "-translate-x-full"
+        }`}
+      >
+        <div className="p-5 sm:p-6">
+          <div className="pb-5 border-b border-white/10 flex items-start justify-between gap-2">
+            <div>
+              <p className="text-xs uppercase tracking-[0.22em] text-[#C2A66B]">
+                Bóveda Jurídica
+              </p>
+              <h1 className="font-editorial text-4xl font-medium tracking-tight text-[#F7F6F2] mt-1">
+                Lacre
+              </h1>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="Cerrar menú"
+              className="md:hidden inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 text-[#D4DAD2] hover:bg-white/[0.08] cursor-pointer"
+            >
+              <CloseIcon />
+            </button>
           </div>
 
-          {/* Tarjeta de perfil con Mi cuenta y Cerrar sesión integrados */}
+          {/* Tarjeta de perfil */}
           <div className="mt-5 mb-6 rounded-xl bg-white/[0.05] border border-white/12 p-3.5">
             <div className="flex items-center gap-3">
               <UserAvatar
@@ -1265,11 +1577,8 @@ export default function App() {
             <div className="mt-3.5 pt-3 border-t border-white/10 grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  clearFeedback();
-                  setActiveTab("account");
-                }}
-                className={`rounded-lg px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                onClick={() => navigateToTab("account")}
+                className={`min-h-[38px] rounded-lg px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
                   activeTab === "account"
                     ? "bg-[#3E5236] text-[#F7F6F2] border border-[#5B7550]/60"
                     : "border border-white/15 bg-white/[0.03] text-[#E6EAE4] hover:bg-white/[0.1]"
@@ -1280,7 +1589,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleLogout()}
-                className="rounded-lg border border-white/15 bg-transparent hover:bg-[#7D222D]/30 hover:border-[#B8505C]/50 px-3 py-2 text-xs font-medium text-[#E6EAE4] transition-colors cursor-pointer"
+                className="min-h-[38px] rounded-lg border border-white/15 bg-transparent hover:bg-[#7D222D]/30 hover:border-[#B8505C]/50 px-3 py-2 text-xs font-medium text-[#E6EAE4] transition-colors cursor-pointer"
               >
                 Cerrar sesión
               </button>
@@ -1293,17 +1602,26 @@ export default function App() {
               return (
                 <button
                   key={item.id}
-                  onClick={() => {
-                    clearFeedback();
-                    setActiveTab(item.id);
-                  }}
-                  className={`w-full text-left rounded-xl px-4 py-3 text-[15px] font-medium transition-colors cursor-pointer ${
+                  type="button"
+                  onClick={() => navigateToTab(item.id)}
+                  className={`w-full min-h-[46px] flex items-center justify-between gap-2 text-left rounded-xl px-4 py-3 text-[15px] font-medium transition-colors cursor-pointer ${
                     active
                       ? "bg-[#3E5236] text-[#F7F6F2] border border-[#5B7550]/60"
                       : "text-[#D4DAD2] hover:bg-white/[0.06] hover:text-[#F7F6F2] border border-transparent"
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.badge > 0 && (
+                    <span
+                      className={`inline-flex items-center justify-center min-w-[22px] h-[22px] rounded-full px-1.5 text-xs font-semibold ${
+                        active
+                          ? "bg-[#C2A66B] text-[#121614]"
+                          : "bg-[#7D222D] text-[#F7F6F2]"
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1316,11 +1634,12 @@ export default function App() {
       </aside>
 
       {/* Contenido principal */}
-      <main className="flex-1 p-6 sm:p-10 max-w-6xl w-full mx-auto">
+      <main className="flex-1 p-4 sm:p-7 lg:p-10 max-w-6xl w-full mx-auto">
         {errorMsg && (
-          <div className="mb-6 flex items-start justify-between gap-4 rounded-xl border border-[#E3C1C6] bg-[#F9ECEE] px-5 py-4 text-[15px] text-[#7D222D]">
-            <span>{errorMsg}</span>
+          <div className="mb-5 flex items-start justify-between gap-4 rounded-xl border border-[#E3C1C6] bg-[#F9ECEE] px-4 sm:px-5 py-3.5 text-[15px] text-[#7D222D]">
+            <span className="break-words">{errorMsg}</span>
             <button
+              type="button"
               onClick={() => setErrorMsg("")}
               className="text-sm font-semibold underline shrink-0 cursor-pointer"
             >
@@ -1330,9 +1649,10 @@ export default function App() {
         )}
 
         {successMsg && (
-          <div className="mb-6 flex items-start justify-between gap-4 rounded-xl border border-[#C8D4C2] bg-[#EEF2EB] px-5 py-4 text-[15px] text-[#3E5236]">
-            <span>{successMsg}</span>
+          <div className="mb-5 flex items-start justify-between gap-4 rounded-xl border border-[#C8D4C2] bg-[#EEF2EB] px-4 sm:px-5 py-3.5 text-[15px] text-[#3E5236]">
+            <span className="break-words">{successMsg}</span>
             <button
+              type="button"
               onClick={() => setSuccessMsg("")}
               className="text-sm font-semibold underline shrink-0 cursor-pointer"
             >
@@ -1343,20 +1663,31 @@ export default function App() {
 
         {/* ==================== TAB: EXPEDIENTES ==================== */}
         {activeTab === "cases" && (
-          <div className="space-y-8">
-            <div>
-              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
-                Expedientes y documentos
-              </h2>
-              <p className="mt-1.5 text-[15px] text-[#444A43]">
-                Secreto profesional activo: solo ves expedientes de tu titularidad o donde recibiste permiso explícito.
-              </p>
+          <div className="space-y-6 sm:space-y-8">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+              <div>
+                <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C]">
+                  Expedientes y documentos
+                </h2>
+                <p className="mt-1.5 text-[15px] text-[#444A43]">
+                  Secreto profesional activo: solo ves expedientes de tu titularidad o donde recibiste permiso explícito.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewCaseFormMobile((v) => !v)}
+                className="sm:hidden w-full min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-4 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+              >
+                {showNewCaseFormMobile ? "Ocultar formulario" : "+ Abrir nuevo expediente"}
+              </button>
             </div>
 
-            {/* Nuevo expediente */}
+            {/* Nuevo expediente (siempre visible en escritorio, colapsable en móvil) */}
             <form
               onSubmit={handleCreateCase}
-              className="rounded-2xl border border-[#E4E1D8] bg-white p-6 shadow-xs"
+              className={`${
+                showNewCaseFormMobile ? "block" : "hidden sm:block"
+              } rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 shadow-xs`}
             >
               <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                 Abrir nuevo expediente
@@ -1391,7 +1722,7 @@ export default function App() {
               <div className="mt-4">
                 <button
                   type="submit"
-                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                 >
                   Crear expediente
                 </button>
@@ -1400,23 +1731,44 @@ export default function App() {
 
             {/* Listado + detalle */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <section className="lg:col-span-5 rounded-2xl border border-[#E4E1D8] bg-white p-6">
-                <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
-                  Mis expedientes accesibles ({cases.length})
-                </h3>
+              <section className="lg:col-span-5 rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                    Mis expedientes ({filteredCases.length})
+                  </h3>
+                </div>
+
+                {cases.length > 0 && (
+                  <div className="relative mb-4">
+                    <SearchIcon className="h-4 w-4 text-[#6B716A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={caseSearch}
+                      onChange={(e) => setCaseSearch(e.target.value)}
+                      placeholder="Buscar por carátula, código o titular..."
+                      className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] pl-10 pr-4 py-2.5 text-base sm:text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                    />
+                  </div>
+                )}
+
                 {cases.length === 0 ? (
                   <p className="text-[15px] text-[#4A5049]">
                     Todavía no tenés expedientes propios ni compartidos.
                   </p>
+                ) : filteredCases.length === 0 ? (
+                  <p className="text-[15px] text-[#4A5049]">
+                    No hay expedientes que coincidan con "{caseSearch}".
+                  </p>
                 ) : (
                   <div className="space-y-3">
-                    {cases.map((c) => {
+                    {filteredCases.map((c) => {
                       const isSelected = selectedCase?.id === c.id;
                       const badge = accessBadge(c.access_level);
                       return (
                         <button
                           key={c.id}
-                          onClick={() => setSelectedCase(c)}
+                          type="button"
+                          onClick={() => handleSelectCase(c)}
                           className={`w-full text-left rounded-xl border p-4 transition-colors cursor-pointer ${
                             isSelected
                               ? "border-[#3E5236] bg-[#EEF2EB]"
@@ -1435,7 +1787,9 @@ export default function App() {
                               </span>
                             )}
                           </div>
-                          <p className="text-base font-semibold text-[#1C1E1C]">{c.title}</p>
+                          <p className="text-base font-semibold text-[#1C1E1C] break-words">
+                            {c.title}
+                          </p>
                           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-sm text-[#444A43]">
                             {c.reference_code && (
                               <span className="font-code text-xs rounded-md bg-white border border-[#DCD8CC] px-2 py-0.5 text-[#3B403A]">
@@ -1443,7 +1797,7 @@ export default function App() {
                               </span>
                             )}
                             {c.access_level !== "owner" && (
-                              <span>Titular: {c.owner_name || c.owner_email}</span>
+                              <span className="truncate">Titular: {c.owner_name || c.owner_email}</span>
                             )}
                           </div>
                         </button>
@@ -1453,65 +1807,102 @@ export default function App() {
                 )}
               </section>
 
-              <section className="lg:col-span-7 space-y-6">
+              <section ref={caseDetailRef} className="lg:col-span-7 space-y-6 scroll-mt-20">
                 {/* Documentos del expediente */}
-                <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+                <div
+                  onDragOver={(e) => {
+                    if (!canUploadSelected) return;
+                    e.preventDefault();
+                    setIsDraggingFile(true);
+                  }}
+                  onDragLeave={() => setIsDraggingFile(false)}
+                  onDrop={handleDropDocument}
+                  className={`rounded-2xl border bg-white p-5 sm:p-6 transition-colors ${
+                    isDraggingFile
+                      ? "border-[#3E5236] bg-[#EEF2EB]/50 ring-2 ring-[#3E5236]/20"
+                      : "border-[#E4E1D8]"
+                  }`}
+                >
                   {!selectedCase ? (
                     <p className="text-[15px] text-[#4A5049]">
-                      Seleccioná un expediente de la izquierda para ver sus documentos y permisos.
+                      Seleccioná un expediente para ver sus documentos y permisos.
                     </p>
                   ) : (
                     <>
-                      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 pb-5 border-b border-[#E4E1D8]">
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`inline-block rounded-md border px-2.5 py-0.5 text-xs font-semibold ${
-                                accessBadge(selectedCase.access_level).cls
-                              }`}
-                            >
-                              {accessBadge(selectedCase.access_level).label}
-                            </span>
-                            {selectedCase.status === "closed" && (
-                              <span className="inline-block rounded-md border border-[#D8D4C8] bg-[#ECEAE2] px-2.5 py-0.5 text-xs font-semibold text-[#4E544D]">
-                                Causa cerrada
+                      <div className="flex flex-col gap-4 pb-5 border-b border-[#E4E1D8]">
+                        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-block rounded-md border px-2.5 py-0.5 text-xs font-semibold ${
+                                  accessBadge(selectedCase.access_level).cls
+                                }`}
+                              >
+                                {accessBadge(selectedCase.access_level).label}
                               </span>
-                            )}
+                              {selectedCase.status === "closed" && (
+                                <span className="inline-block rounded-md border border-[#D8D4C8] bg-[#ECEAE2] px-2.5 py-0.5 text-xs font-semibold text-[#4E544D]">
+                                  Causa cerrada
+                                </span>
+                              )}
+                            </div>
+                            <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mt-1.5 break-words">
+                              {selectedCase.title}
+                            </h3>
+                            <p className="text-sm text-[#444A43] mt-0.5 break-words">
+                              Propietario:{" "}
+                              <strong className="font-medium">
+                                {selectedCase.owner_name
+                                  ? `${selectedCase.owner_name} (${selectedCase.owner_email})`
+                                  : selectedCase.owner_email}
+                              </strong>
+                            </p>
                           </div>
-                          <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mt-1.5">
-                            {selectedCase.title}
-                          </h3>
-                          <p className="text-sm text-[#444A43] mt-0.5">
-                            Propietario:{" "}
-                            <strong className="font-medium">
-                              {selectedCase.owner_name
-                                ? `${selectedCase.owner_name} (${selectedCase.owner_email})`
-                                : selectedCase.owner_email}
-                            </strong>
-                          </p>
-                        </div>
 
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {canUploadSelected && (
-                            <label className="inline-flex items-center justify-center rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer">
-                              {uploading ? "Cifrando..." : "Subir documento"}
-                              <input
-                                type="file"
-                                className="hidden"
-                                disabled={uploading}
-                                onChange={handleUploadDocument}
-                              />
-                            </label>
-                          )}
                           {selectedCase.access_level === "owner" && selectedCase.status === "open" && (
                             <button
+                              type="button"
                               onClick={() => handleCloseCase(selectedCase)}
-                              className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                              className="w-full sm:w-auto min-h-[42px] rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium transition-colors cursor-pointer shrink-0"
                             >
                               Cerrar causa
                             </button>
                           )}
                         </div>
+
+                        {/* Subida rápida (móvil: archivo/PDF + cámara; escritorio: botones + drag & drop) */}
+                        {canUploadSelected && (
+                          <div className="rounded-xl border border-dashed border-[#C8D4C2] bg-[#F7F9F6] p-3.5 sm:p-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <label className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer">
+                                <UploadIcon />
+                                <span>{uploading ? "Cifrando y guardando..." : "Subir archivo / PDF"}</span>
+                                <input
+                                  type="file"
+                                  className="hidden"
+                                  disabled={uploading}
+                                  onChange={handleUploadDocument}
+                                />
+                              </label>
+
+                              <label className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl border border-[#3E5236] bg-white hover:bg-[#EEF2EB] text-[#3E5236] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer">
+                                <CameraIcon />
+                                <span>{uploading ? "Procesando..." : "Foto / Escanear"}</span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  capture="environment"
+                                  className="hidden"
+                                  disabled={uploading}
+                                  onChange={handleUploadDocument}
+                                />
+                              </label>
+                            </div>
+                            <p className="hidden sm:block mt-2 text-xs text-[#4A5049] text-center">
+                              También podés arrastrar y soltar un documento sobre este panel para cifrarlo con AES-256-GCM.
+                            </p>
+                          </div>
+                        )}
                       </div>
 
                       <div className="mt-5 space-y-3">
@@ -1520,50 +1911,55 @@ export default function App() {
                             Este expediente aún no tiene documentos en bóveda.
                           </p>
                         ) : (
-                          documents.map((doc) => (
-                            <div
-                              key={doc.id}
-                              className="flex flex-col gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
-                            >
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          documents.map((doc) => {
+                            const docName = doc.filename || doc.original_name || "Documento";
+                            const docHash = doc.sha256 || doc.sha256_hex || "";
+                            return (
+                              <div
+                                key={doc.id}
+                                className="flex flex-col gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                              >
                                 <div className="min-w-0">
-                                  <p className="text-base font-medium text-[#1C1E1C] truncate">
-                                    {doc.filename}
+                                  <p className="text-base font-medium text-[#1C1E1C] break-words">
+                                    {docName}
                                   </p>
                                   <p className="text-sm text-[#444A43] mt-0.5">
                                     {formatBytes(doc.size_bytes)} · {formatDateTime(doc.created_at)}
                                     {(doc.uploaded_by_name || doc.uploaded_by_email) &&
                                       ` · Subido por ${doc.uploaded_by_name || doc.uploaded_by_email}`}
                                   </p>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyDocHash(doc)}
-                                    title={`Copiar sello SHA-256 completo:\n${doc.sha256}`}
-                                    className={`mt-2 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors cursor-pointer ${
-                                      copiedDocHashId === doc.id
-                                        ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#3E5236] font-semibold"
-                                        : "border-[#D8D4C8] bg-white text-[#4A5049] hover:bg-[#F3F1EA]"
-                                    }`}
-                                  >
-                                    <span>
-                                      {copiedDocHashId === doc.id
-                                        ? "Sello digital copiado ✓"
-                                        : `Sello digital: ${doc.sha256.slice(0, 10)} · Copiar`}
-                                    </span>
-                                  </button>
+                                  {docHash && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyDocHash(doc)}
+                                      title={`Copiar sello SHA-256 completo:\n${docHash}`}
+                                      className={`mt-2 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
+                                        copiedDocHashId === doc.id
+                                          ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#3E5236] font-semibold"
+                                          : "border-[#D8D4C8] bg-white text-[#4A5049] hover:bg-[#F3F1EA]"
+                                      }`}
+                                    >
+                                      <span className="font-code">
+                                        {copiedDocHashId === doc.id
+                                          ? "Sello digital copiado ✓"
+                                          : `SHA-256: ${docHash.slice(0, 10)} · Copiar`}
+                                      </span>
+                                    </button>
+                                  )}
                                 </div>
 
-                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                <div className="flex flex-wrap items-center gap-2 pt-1">
                                   <button
+                                    type="button"
                                     onClick={() => handleDownloadDocument(doc)}
-                                    className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                                    className="flex-1 sm:flex-none min-h-[42px] rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
                                   >
                                     Descargar
                                   </button>
 
                                   {doc.can_edit && (
                                     <>
-                                      <label className="rounded-xl border border-[#855D1B]/50 text-[#855D1B] hover:bg-[#FBF6EB] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer">
+                                      <label className="flex-1 sm:flex-none min-h-[42px] inline-flex items-center justify-center rounded-xl border border-[#855D1B]/50 text-[#855D1B] hover:bg-[#FBF6EB] px-4 py-2 text-sm font-medium transition-colors cursor-pointer">
                                         {replacingDocId === doc.id ? "Guardando..." : "Reemplazar"}
                                         <input
                                           type="file"
@@ -1573,8 +1969,9 @@ export default function App() {
                                         />
                                       </label>
                                       <button
+                                        type="button"
                                         onClick={() => handleDeleteDocument(doc)}
-                                        className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                                        className="flex-1 sm:flex-none min-h-[42px] rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
                                       >
                                         Eliminar
                                       </button>
@@ -1582,8 +1979,8 @@ export default function App() {
                                   )}
                                 </div>
                               </div>
-                            </div>
-                          ))
+                            );
+                          })
                         )}
                       </div>
                     </>
@@ -1592,7 +1989,7 @@ export default function App() {
 
                 {/* Panel de permisos (exclusivo del Propietario) */}
                 {selectedCase && selectedCase.access_level === "owner" && (
-                  <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-5">
+                  <div className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-5">
                     <div>
                       <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                         Permisos del expediente
@@ -1646,7 +2043,7 @@ export default function App() {
                           onChange={(e) => setPermGrantType(e.target.value)}
                           className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                         >
-                          <option value="temporary">Temporal (24 horas)</option>
+                          <option value="temporary">Temporal (horas)</option>
                           <option value="until_closed">Total hasta cerrar la causa</option>
                         </select>
                       </div>
@@ -1671,7 +2068,7 @@ export default function App() {
                         <button
                           type="submit"
                           disabled={permSaving || otherMembers.length === 0}
-                          className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-5 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                          className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-5 py-2.5 text-sm font-medium transition-colors cursor-pointer"
                         >
                           {permSaving ? "Otorgando permiso..." : "Otorgar permiso"}
                         </button>
@@ -1693,8 +2090,8 @@ export default function App() {
                             key={p.id}
                             className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5"
                           >
-                            <div>
-                              <p className="text-sm font-semibold text-[#1C1E1C]">
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-[#1C1E1C] break-words">
                                 {p.grantee_email} ·{" "}
                                 {p.access_level === "editor" ? "Editor" : "Observador"}
                               </p>
@@ -1707,8 +2104,9 @@ export default function App() {
                             </div>
                             {p.active ? (
                               <button
+                                type="button"
                                 onClick={() => handleRevokePermission(p.id)}
-                                className="rounded-lg border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-3 py-1.5 text-xs font-medium shrink-0 cursor-pointer"
+                                className="w-full sm:w-auto min-h-[38px] rounded-lg border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-3 py-1.5 text-xs font-medium shrink-0 cursor-pointer"
                               >
                                 Revocar
                               </button>
@@ -1728,10 +2126,10 @@ export default function App() {
 
         {/* ==================== TAB: PLAZOS PROCESALES ==================== */}
         {activeTab === "deadlines" && (
-          <div className="space-y-8">
+          <div className="space-y-6 sm:space-y-8">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div>
-                <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+                <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C]">
                   Plazos procesales
                 </h2>
                 <p className="mt-1.5 text-[15px] text-[#444A43]">
@@ -1739,20 +2137,32 @@ export default function App() {
                 </p>
               </div>
 
-              {role === "admin" && (
+              <div className="flex flex-col sm:flex-row gap-2.5 shrink-0">
                 <button
-                  onClick={handleDispatchAlerts}
-                  disabled={dispatching}
-                  className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] disabled:opacity-60 px-5 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0"
+                  type="button"
+                  onClick={() => setShowNewDeadlineFormMobile((v) => !v)}
+                  className="sm:hidden w-full min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-4 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                 >
-                  {dispatching ? "Despachando..." : "Despachar alertas ahora (48h)"}
+                  {showNewDeadlineFormMobile ? "Ocultar formulario" : "+ Agendar vencimiento"}
                 </button>
-              )}
+                {role === "admin" && (
+                  <button
+                    type="button"
+                    onClick={handleDispatchAlerts}
+                    disabled={dispatching}
+                    className="w-full sm:w-auto min-h-[44px] rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] disabled:opacity-60 px-5 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                  >
+                    {dispatching ? "Despachando..." : "Despachar alertas ahora (48h)"}
+                  </button>
+                )}
+              </div>
             </div>
 
             <form
               onSubmit={handleCreateDeadline}
-              className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
+              className={`${
+                showNewDeadlineFormMobile ? "block" : "hidden sm:block"
+              } rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6`}
             >
               <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                 Agendar vencimiento
@@ -1808,22 +2218,48 @@ export default function App() {
               <div className="mt-4">
                 <button
                   type="submit"
-                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                 >
                   Guardar plazo
                 </button>
               </div>
             </form>
 
-            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
-              <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
-                Agenda de vencimientos ({deadlines.length})
-              </h3>
-              {deadlines.length === 0 ? (
-                <p className="text-[15px] text-[#4A5049]">No hay plazos registrados.</p>
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+                <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                  Agenda de vencimientos ({filteredDeadlines.length})
+                </h3>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: "all", label: "Todos" },
+                    { id: "pending", label: "Pendientes" },
+                    { id: "overdue", label: "Vencidos" },
+                    { id: "completed", label: "Cumplidos" },
+                  ].map((pill) => (
+                    <button
+                      key={pill.id}
+                      type="button"
+                      onClick={() => setDeadlineFilter(pill.id)}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors cursor-pointer ${
+                        deadlineFilter === pill.id
+                          ? "bg-[#3E5236] text-[#F7F6F2] border-[#3E5236]"
+                          : "bg-[#FCFBF9] text-[#4E544D] border-[#D8D4C8] hover:bg-[#F3F1EA]"
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredDeadlines.length === 0 ? (
+                <p className="text-[15px] text-[#4A5049]">
+                  No hay plazos para el filtro seleccionado.
+                </p>
               ) : (
                 <div className="space-y-3">
-                  {deadlines.map((dl) => {
+                  {filteredDeadlines.map((dl) => {
                     const isCompleted = dl.status === "completed";
                     const isOverdue = !isCompleted && new Date(dl.due_at).getTime() < Date.now();
 
@@ -1844,16 +2280,18 @@ export default function App() {
                         key={dl.id}
                         className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
                       >
-                        <div>
+                        <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2.5">
                             <span
                               className={`inline-block rounded-lg border px-2.5 py-0.5 text-xs font-semibold ${badgeClass}`}
                             >
                               {badgeLabel}
                             </span>
-                            <p className="text-base font-semibold text-[#1C1E1C]">{dl.title}</p>
+                            <p className="text-base font-semibold text-[#1C1E1C] break-words">
+                              {dl.title}
+                            </p>
                           </div>
-                          <p className="text-sm text-[#444A43] mt-1">
+                          <p className="text-sm text-[#444A43] mt-1 break-words">
                             Expediente:{" "}
                             <strong className="font-medium text-[#2F332E]">{dl.case_title}</strong>
                           </p>
@@ -1869,8 +2307,9 @@ export default function App() {
 
                         {!isCompleted && dl.access_level !== "viewer" && (
                           <button
+                            type="button"
                             onClick={() => handleCompleteDeadline(dl.id)}
-                            className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium shrink-0 transition-colors cursor-pointer"
+                            className="w-full sm:w-auto min-h-[42px] rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium shrink-0 transition-colors cursor-pointer"
                           >
                             Marcar cumplido
                           </button>
@@ -1886,9 +2325,9 @@ export default function App() {
 
         {/* ==================== TAB: EQUIPO ==================== */}
         {activeTab === "team" && (
-          <div className="space-y-8">
+          <div className="space-y-6 sm:space-y-8">
             <div>
-              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+              <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C]">
                 {role === "admin" ? "Equipo e invitaciones" : "Equipo del estudio"}
               </h2>
               <p className="mt-1.5 text-[15px] text-[#444A43]">
@@ -1896,7 +2335,7 @@ export default function App() {
               </p>
             </div>
 
-            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
               <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                 Integrantes activos ({teamMembers.length})
               </h3>
@@ -1942,7 +2381,7 @@ export default function App() {
 
             {role === "admin" && (
               <>
-                <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-4">
+                <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-4">
                   <div>
                     <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                       Dominios institucionales autorizados ({allowedDomains.length})
@@ -1996,7 +2435,7 @@ export default function App() {
                     <button
                       type="submit"
                       disabled={domainBusy || !newDomain.trim()}
-                      className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0"
+                      className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0"
                     >
                       {domainBusy ? "Guardando..." : "Agregar dominio"}
                     </button>
@@ -2005,7 +2444,7 @@ export default function App() {
 
                 <form
                   onSubmit={handleSendInvite}
-                  className="rounded-2xl border border-[#E4E1D8] bg-white p-6"
+                  className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6"
                 >
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                     Invitar miembro al estudio
@@ -2052,14 +2491,14 @@ export default function App() {
                     <button
                       type="submit"
                       disabled={inviting}
-                      className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                      className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                     >
                       {inviting ? "Enviando invitación..." : "Enviar invitación por correo"}
                     </button>
                   </div>
                 </form>
 
-                <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+                <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                     Historial de invitaciones ({invitations.length})
                   </h3>
@@ -2085,15 +2524,17 @@ export default function App() {
                             key={inv.id}
                             className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
                           >
-                            <div>
-                              <p className="text-base font-medium text-[#1C1E1C]">{inv.email}</p>
+                            <div className="min-w-0">
+                              <p className="text-base font-medium text-[#1C1E1C] break-words">
+                                {inv.email}
+                              </p>
                               <p className="text-sm text-[#444A43] mt-0.5">
                                 Rol: {inv.role === "admin" ? "Administrador" : "Abogado"} · Expira:{" "}
                                 <span className="font-code">{formatDateTime(inv.expires_at)}</span>
                               </p>
                             </div>
                             <span
-                              className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 ${statusClass}`}
+                              className={`inline-block rounded-lg border px-3 py-1 text-xs font-semibold shrink-0 self-start sm:self-center ${statusClass}`}
                             >
                               {statusLabel}
                             </span>
@@ -2110,9 +2551,9 @@ export default function App() {
 
         {/* ==================== TAB: MI CUENTA ==================== */}
         {activeTab === "account" && (
-          <div className="space-y-8">
+          <div className="space-y-6 sm:space-y-8">
             <div>
-              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+              <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C]">
                 Mi cuenta
               </h2>
               <p className="mt-1.5 text-[15px] text-[#444A43]">
@@ -2120,14 +2561,14 @@ export default function App() {
               </p>
             </div>
 
-            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
               <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                 Perfil institucional
               </h3>
               <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-[15px]">
                 <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
                   <dt className="text-xs uppercase tracking-wider text-[#4A5049]">Correo</dt>
-                  <dd className="mt-1 font-medium text-[#1C1E1C]">
+                  <dd className="mt-1 font-medium text-[#1C1E1C] break-words">
                     {accountInfo?.email || userEmail}
                   </dd>
                 </div>
@@ -2156,7 +2597,7 @@ export default function App() {
               {/* Identidad opcional (Nombre + Foto) */}
               <form
                 onSubmit={handleSaveProfile}
-                className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-5"
+                className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-5"
               >
                 <div>
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
@@ -2175,7 +2616,7 @@ export default function App() {
                     size="lg"
                   />
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <label className="rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium transition-colors cursor-pointer">
+                    <label className="min-h-[42px] inline-flex items-center rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-4 py-2 text-sm font-medium transition-colors cursor-pointer">
                       {profileAvatar ? "Cambiar foto" : "Subir foto"}
                       <input
                         type="file"
@@ -2188,7 +2629,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setProfileAvatar("")}
-                        className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                        className="min-h-[42px] rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
                       >
                         Quitar foto
                       </button>
@@ -2213,7 +2654,7 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={profileSaving}
-                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                 >
                   {profileSaving ? "Guardando perfil..." : "Guardar perfil"}
                 </button>
@@ -2222,7 +2663,7 @@ export default function App() {
               {/* Cambiar contraseña */}
               <form
                 onSubmit={handleChangePassword}
-                className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-4"
+                className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-4"
               >
                 <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                   Cambiar contraseña
@@ -2234,6 +2675,7 @@ export default function App() {
                   <input
                     type="password"
                     required
+                    autoComplete="current-password"
                     value={currentPw}
                     onChange={(e) => setCurrentPw(e.target.value)}
                     className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
@@ -2247,6 +2689,7 @@ export default function App() {
                     type="password"
                     required
                     minLength={10}
+                    autoComplete="new-password"
                     value={newPw}
                     onChange={(e) => setNewPw(e.target.value)}
                     className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
@@ -2260,6 +2703,7 @@ export default function App() {
                     type="password"
                     required
                     minLength={10}
+                    autoComplete="new-password"
                     value={confirmNewPw}
                     onChange={(e) => setConfirmNewPw(e.target.value)}
                     className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
@@ -2268,7 +2712,7 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={pwSaving}
-                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
                 >
                   {pwSaving ? "Actualizando..." : "Actualizar contraseña"}
                 </button>
@@ -2279,9 +2723,9 @@ export default function App() {
 
         {/* ==================== TAB: MODO EMERGENCIA (BREAK-GLASS) ==================== */}
         {activeTab === "emergency" && role === "admin" && (
-          <div className="space-y-8">
+          <div className="space-y-6 sm:space-y-8">
             <div>
-              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+              <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C]">
                 Acceso de emergencia (24 horas)
               </h2>
               <p className="mt-1.5 text-[15px] text-[#444A43]">
@@ -2291,8 +2735,9 @@ export default function App() {
 
             {emergencyCaseId && (
               <form
+                ref={emergencyFormRef}
                 onSubmit={handleActivateEmergency}
-                className="rounded-2xl border border-[#E3C1C6] bg-[#F9ECEE] p-6 space-y-4"
+                className="rounded-2xl border border-[#E3C1C6] bg-[#F9ECEE] p-5 sm:p-6 space-y-4 scroll-mt-20"
               >
                 <h3 className="font-editorial text-2xl font-medium text-[#7D222D]">
                   Declarar motivo de emergencia
@@ -2317,11 +2762,11 @@ export default function App() {
                     className="w-full rounded-xl border border-[#E3C1C6] bg-white px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#7D222D] focus:outline-none focus:ring-2 focus:ring-[#7D222D]/20"
                   />
                 </div>
-                <div className="flex flex-wrap gap-3">
+                <div className="flex flex-col sm:flex-row gap-3">
                   <button
                     type="submit"
                     disabled={emergencyLoading}
-                    className="rounded-xl bg-[#7D222D] hover:bg-[#661B24] disabled:opacity-60 text-[#F7F6F2] px-5 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                    className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#7D222D] hover:bg-[#661B24] disabled:opacity-60 text-[#F7F6F2] px-5 py-2.5 text-sm font-medium transition-colors cursor-pointer"
                   >
                     {emergencyLoading
                       ? "Activando y notificando..."
@@ -2333,7 +2778,7 @@ export default function App() {
                       setEmergencyCaseId("");
                       setEmergencyReason("");
                     }}
-                    className="rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-white px-5 py-2.5 text-sm font-medium cursor-pointer"
+                    className="w-full sm:w-auto min-h-[44px] rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-white px-5 py-2.5 text-sm font-medium cursor-pointer"
                   >
                     Cancelar
                   </button>
@@ -2341,7 +2786,7 @@ export default function App() {
               </form>
             )}
 
-            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
               <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                 Directorio mínimo de causas del estudio ({adminDirectory.length})
               </h3>
@@ -2356,7 +2801,7 @@ export default function App() {
                         key={c.id}
                         className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
                       >
-                        <div>
+                        <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <span
                               className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${badge.cls}`}
@@ -2369,8 +2814,10 @@ export default function App() {
                               </span>
                             )}
                           </div>
-                          <p className="text-base font-semibold text-[#1C1E1C] mt-1">{c.title}</p>
-                          <p className="text-sm text-[#444A43] mt-0.5">
+                          <p className="text-base font-semibold text-[#1C1E1C] mt-1 break-words">
+                            {c.title}
+                          </p>
+                          <p className="text-sm text-[#444A43] mt-0.5 break-words">
                             Propietario: <strong className="font-medium">{c.owner_email}</strong>
                             {c.emergency_active && (
                               <span className="ml-2 text-[#7D222D] font-medium">
@@ -2385,18 +2832,17 @@ export default function App() {
                             <span className="text-xs font-medium text-[#444A43]">Sos propietario</span>
                           ) : c.emergency_active ? (
                             <button
+                              type="button"
                               onClick={() => handleEndEmergency(c.id)}
-                              className="rounded-xl border border-[#7D222D] text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium cursor-pointer"
+                              className="w-full sm:w-auto min-h-[42px] rounded-xl border border-[#7D222D] text-[#7D222D] hover:bg-[#F9ECEE] px-4 py-2 text-sm font-medium cursor-pointer"
                             >
                               Finalizar emergencia
                             </button>
                           ) : (
                             <button
-                              onClick={() => {
-                                setEmergencyCaseId(c.id);
-                                setEmergencyReason("");
-                              }}
-                              className="rounded-xl bg-[#7D222D] hover:bg-[#661B24] text-[#F7F6F2] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                              type="button"
+                              onClick={() => handleStartEmergency(c.id)}
+                              className="w-full sm:w-auto min-h-[42px] rounded-xl bg-[#7D222D] hover:bg-[#661B24] text-[#F7F6F2] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
                             >
                               Activar emergencia (24h)
                             </button>
@@ -2413,9 +2859,9 @@ export default function App() {
 
         {/* ==================== TAB: AUDITORÍA SHA-256 ==================== */}
         {activeTab === "audit" && role === "admin" && (
-          <div className="space-y-8">
+          <div className="space-y-6 sm:space-y-8">
             <div>
-              <h2 className="font-editorial text-4xl font-medium text-[#1C1E1C]">
+              <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C]">
                 Registro de auditoría
               </h2>
               <p className="mt-1.5 text-[15px] text-[#444A43]">
@@ -2424,8 +2870,8 @@ export default function App() {
             </div>
 
             {/* Verificador de integridad */}
-            <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                     Integridad de la cadena
@@ -2435,9 +2881,10 @@ export default function App() {
                   </p>
                 </div>
                 <button
+                  type="button"
                   onClick={handleVerifyAudit}
                   disabled={auditLoading}
-                  className="rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-3 text-[15px] font-medium transition-colors cursor-pointer"
+                  className="w-full sm:w-auto min-h-[46px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-3 text-[15px] font-medium transition-colors cursor-pointer shrink-0"
                 >
                   {auditLoading ? "Verificando cadena..." : "Verificar integridad"}
                 </button>
@@ -2445,7 +2892,7 @@ export default function App() {
 
               {auditResult && (
                 <div
-                  className={`rounded-xl border p-6 ${
+                  className={`rounded-xl border p-5 sm:p-6 ${
                     auditResult.valid
                       ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#2F4028]"
                       : "border-[#E3C1C6] bg-[#F9ECEE] text-[#7D222D]"
@@ -2479,25 +2926,20 @@ export default function App() {
             </div>
 
             {/* Historial filtrable y paginado */}
-            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-5">
-              <div className="flex flex-wrap items-end justify-between gap-3">
-                <div>
-                  <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
-                    Historial de eventos ({auditTotal})
-                  </h3>
-                  <p className="text-sm text-[#444A43] mt-0.5">
-                    Ordenado del más reciente al más antiguo.
-                  </p>
-                </div>
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-5">
+              <div>
+                <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                  Historial de eventos ({auditTotal})
+                </h3>
+                <p className="text-sm text-[#444A43] mt-0.5">
+                  Ordenado del más reciente al más antiguo.
+                </p>
               </div>
 
               {/* Filtros */}
               <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  loadAuditLogs(0);
-                }}
-                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2"
+                onSubmit={handleApplyAuditFilters}
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1"
               >
                 <div>
                   <label className="block text-xs font-medium text-[#3B403A] mb-1">
@@ -2506,7 +2948,7 @@ export default function App() {
                   <select
                     value={auditAction}
                     onChange={(e) => setAuditAction(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2.5 text-base sm:text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
                   >
                     <option value="">Todas las acciones</option>
                     {Object.entries(AUDIT_ACTION_META).map(([key, meta]) => (
@@ -2524,7 +2966,7 @@ export default function App() {
                   <select
                     value={auditActorId}
                     onChange={(e) => setAuditActorId(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2.5 text-base sm:text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
                   >
                     <option value="">Todos los usuarios</option>
                     {teamMembers.map((m) => (
@@ -2543,7 +2985,7 @@ export default function App() {
                     type="date"
                     value={auditFrom}
                     onChange={(e) => setAuditFrom(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2.5 text-base sm:text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
                   />
                 </div>
 
@@ -2555,7 +2997,7 @@ export default function App() {
                     type="date"
                     value={auditTo}
                     onChange={(e) => setAuditTo(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3 py-2.5 text-base sm:text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
                   />
                 </div>
 
@@ -2563,27 +3005,21 @@ export default function App() {
                   <button
                     type="submit"
                     disabled={auditLogsLoading}
-                    className="flex-1 rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                    className="flex-1 min-h-[42px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
                   >
                     Filtrar
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setAuditAction("");
-                      setAuditActorId("");
-                      setAuditFrom("");
-                      setAuditTo("");
-                      loadAuditLogs(0, { action: "", actor_id: "", from: "", to: "" });
-                    }}
-                    className="rounded-xl border border-[#D8D4C8] text-[#4E544D] hover:bg-[#F3F1EA] px-3 py-2 text-sm font-medium cursor-pointer"
+                    onClick={handleClearAuditFilters}
+                    className="min-h-[42px] rounded-xl border border-[#D8D4C8] text-[#4E544D] hover:bg-[#F3F1EA] px-3.5 py-2 text-sm font-medium cursor-pointer"
                   >
                     Limpiar
                   </button>
                 </div>
               </form>
 
-              {/* Tabla de registros */}
+              {/* Listado de registros: Tarjetas en móvil + Tabla en escritorio */}
               {auditLogsLoading ? (
                 <p className="text-[15px] text-[#4A5049] py-4">Cargando historial...</p>
               ) : auditLogs.length === 0 ? (
@@ -2591,89 +3027,166 @@ export default function App() {
                   No se encontraron eventos para los filtros seleccionados.
                 </p>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-sm">
-                    <thead>
-                      <tr className="border-b border-[#E4E1D8] text-xs uppercase tracking-wider text-[#4A5049]">
-                        <th className="py-3 pr-4 font-medium">ID</th>
-                        <th className="py-3 pr-4 font-medium">Fecha</th>
-                        <th className="py-3 pr-4 font-medium">Responsable</th>
-                        <th className="py-3 pr-4 font-medium">Evento</th>
-                        <th className="py-3 pr-4 font-medium">Objeto / Detalle</th>
-                        <th className="py-3 font-medium">Sello digital</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#EFECE4]">
-                      {auditLogs.map((log) => {
-                        const meta = AUDIT_ACTION_META[log.action] || {
-                          label: log.action,
-                          critical: false,
-                        };
-                        const actorDisplay =
-                          log.actor_name || log.actor_email || "Sistema (Worker)";
-                        return (
-                          <tr key={log.id} className="align-top hover:bg-[#FCFBF9]">
-                            <td className="py-3 pr-4 font-code text-xs text-[#4A5049]">
+                <>
+                  {/* Vista Mobile: tarjetas apiladas */}
+                  <div className="md:hidden space-y-3">
+                    {auditLogs.map((log) => {
+                      const meta = getAuditActionMeta(log.action);
+                      const actorDisplay =
+                        log.actor_name || log.actor_email || "Sistema (Worker)";
+                      const hashStr = log.entry_hash || "";
+
+                      return (
+                        <article
+                          key={log.id}
+                          className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4 space-y-2.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span
+                              className={`inline-block rounded-md border px-2.5 py-0.5 text-xs font-semibold ${
+                                meta.critical
+                                  ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
+                                  : "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                              }`}
+                            >
+                              {meta.label}
+                            </span>
+                            <span className="font-code text-xs text-[#4A5049] shrink-0">
                               #{log.id}
-                            </td>
-                            <td className="py-3 pr-4 whitespace-nowrap font-code text-xs text-[#3B403A]">
+                            </span>
+                          </div>
+
+                          <div className="text-sm">
+                            <p className="font-medium text-[#1C1E1C] break-words">
+                              {log.target_label || `${log.target_type}: ${log.target_id}`}
+                            </p>
+                            <p className="text-xs text-[#444A43] mt-1">
+                              Responsable:{" "}
+                              <strong className="font-medium text-[#1C1E1C]">{actorDisplay}</strong>
+                              {log.actor_name && log.actor_email && ` (${log.actor_email})`}
+                            </p>
+                            <p className="text-xs font-code text-[#4A5049] mt-0.5">
                               {formatDateTime(log.created_at)}
-                            </td>
-                            <td className="py-3 pr-4">
-                              <p className="font-medium text-[#1C1E1C]">{actorDisplay}</p>
-                              {log.actor_name && log.actor_email && (
-                                <p className="text-xs text-[#4A5049]">{log.actor_email}</p>
-                              )}
-                            </td>
-                            <td className="py-3 pr-4">
-                              <span
-                                className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${
-                                  meta.critical
-                                    ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
-                                    : "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
-                                }`}
-                              >
-                                {meta.label}
-                              </span>
-                            </td>
-                            <td className="py-3 pr-4 max-w-sm">
-                              <p
-                                className="text-sm font-medium text-[#1C1E1C] break-words"
-                                title={`${log.target_type}: ${log.target_id}`}
-                              >
-                                {log.target_label || `${log.target_type}: ${log.target_id}`}
-                              </p>
-                              {log.detail && (
-                                <p className="mt-1 text-xs text-[#7D222D] bg-[#F9ECEE] border border-[#E3C1C6] rounded-md px-2 py-1">
-                                  Motivo: {log.detail}
-                                </p>
-                              )}
-                            </td>
-                            <td className="py-3 whitespace-nowrap">
+                            </p>
+                          </div>
+
+                          {log.detail && (
+                            <p className="text-xs text-[#7D222D] bg-[#F9ECEE] border border-[#E3C1C6] rounded-lg px-2.5 py-1.5 break-words">
+                              Motivo: {log.detail}
+                            </p>
+                          )}
+
+                          {hashStr && (
+                            <div className="pt-2 border-t border-[#EFECE4] flex items-center justify-between gap-2">
+                              <span className="text-xs text-[#4A5049]">Sello SHA-256</span>
                               <button
                                 type="button"
                                 onClick={() => handleCopyHash(log)}
-                                title={`Copiar SHA-256 completo:\n${log.entry_hash}`}
-                                className={`rounded-lg border px-2.5 py-1 font-code text-xs transition-colors cursor-pointer ${
+                                className={`min-h-[34px] rounded-lg border px-3 py-1 font-code text-xs transition-colors cursor-pointer ${
                                   copiedHashId === log.id
                                     ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#3E5236] font-semibold"
-                                    : "border-[#D8D4C8] bg-[#FCFBF9] text-[#4E544D] hover:bg-[#F3F1EA]"
+                                    : "border-[#D8D4C8] bg-white text-[#4E544D] hover:bg-[#F3F1EA]"
                                 }`}
                               >
-                                {copiedHashId === log.id ? "Copiado ✓" : log.entry_hash.slice(0, 8)}
+                                {copiedHashId === log.id
+                                  ? "Copiado ✓"
+                                  : `${hashStr.slice(0, 10)} · Copiar`}
                               </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+
+                  {/* Vista Escritorio: tabla */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-sm">
+                      <thead>
+                        <tr className="border-b border-[#E4E1D8] text-xs uppercase tracking-wider text-[#4A5049]">
+                          <th className="py-3 pr-4 font-medium">ID</th>
+                          <th className="py-3 pr-4 font-medium">Fecha</th>
+                          <th className="py-3 pr-4 font-medium">Responsable</th>
+                          <th className="py-3 pr-4 font-medium">Evento</th>
+                          <th className="py-3 pr-4 font-medium">Objeto / Detalle</th>
+                          <th className="py-3 font-medium">Sello digital</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#EFECE4]">
+                        {auditLogs.map((log) => {
+                          const meta = getAuditActionMeta(log.action);
+                          const actorDisplay =
+                            log.actor_name || log.actor_email || "Sistema (Worker)";
+                          const hashStr = log.entry_hash || "";
+
+                          return (
+                            <tr key={log.id} className="align-top hover:bg-[#FCFBF9]">
+                              <td className="py-3 pr-4 font-code text-xs text-[#4A5049]">
+                                #{log.id}
+                              </td>
+                              <td className="py-3 pr-4 whitespace-nowrap font-code text-xs text-[#3B403A]">
+                                {formatDateTime(log.created_at)}
+                              </td>
+                              <td className="py-3 pr-4">
+                                <p className="font-medium text-[#1C1E1C]">{actorDisplay}</p>
+                                {log.actor_name && log.actor_email && (
+                                  <p className="text-xs text-[#4A5049]">{log.actor_email}</p>
+                                )}
+                              </td>
+                              <td className="py-3 pr-4">
+                                <span
+                                  className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${
+                                    meta.critical
+                                      ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
+                                      : "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                                  }`}
+                                >
+                                  {meta.label}
+                                </span>
+                              </td>
+                              <td className="py-3 pr-4 max-w-sm">
+                                <p
+                                  className="text-sm font-medium text-[#1C1E1C] break-words"
+                                  title={`${log.target_type}: ${log.target_id}`}
+                                >
+                                  {log.target_label || `${log.target_type}: ${log.target_id}`}
+                                </p>
+                                {log.detail && (
+                                  <p className="mt-1 text-xs text-[#7D222D] bg-[#F9ECEE] border border-[#E3C1C6] rounded-md px-2 py-1">
+                                    Motivo: {log.detail}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-3 whitespace-nowrap">
+                                {hashStr ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyHash(log)}
+                                    title={`Copiar SHA-256 completo:\n${hashStr}`}
+                                    className={`rounded-lg border px-2.5 py-1 font-code text-xs transition-colors cursor-pointer ${
+                                      copiedHashId === log.id
+                                        ? "border-[#C8D4C2] bg-[#EEF2EB] text-[#3E5236] font-semibold"
+                                        : "border-[#D8D4C8] bg-[#FCFBF9] text-[#4E544D] hover:bg-[#F3F1EA]"
+                                    }`}
+                                  >
+                                    {copiedHashId === log.id ? "Copiado ✓" : hashStr.slice(0, 8)}
+                                  </button>
+                                ) : (
+                                  <span className="text-xs text-[#4A5049]">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
 
               {/* Paginación */}
               {auditTotal > AUDIT_PAGE_SIZE && (
-                <div className="flex items-center justify-between pt-3 border-t border-[#E4E1D8] text-sm">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-[#E4E1D8] text-sm">
                   <span className="text-[#444A43]">
                     Mostrando {auditOffset + 1}–{Math.min(auditOffset + auditLogs.length, auditTotal)} de{" "}
                     {auditTotal}
@@ -2682,16 +3195,23 @@ export default function App() {
                     <button
                       type="button"
                       disabled={auditOffset === 0 || auditLogsLoading}
-                      onClick={() => loadAuditLogs(Math.max(0, auditOffset - AUDIT_PAGE_SIZE))}
-                      className="rounded-xl border border-[#D8D4C8] px-3.5 py-1.5 text-sm font-medium text-[#1C1E1C] hover:bg-[#F3F1EA] disabled:opacity-45 cursor-pointer"
+                      onClick={() =>
+                        loadAuditLogs(
+                          Math.max(0, auditOffset - AUDIT_PAGE_SIZE),
+                          appliedAuditFilters
+                        )
+                      }
+                      className="flex-1 sm:flex-none min-h-[40px] rounded-xl border border-[#D8D4C8] px-3.5 py-1.5 text-sm font-medium text-[#1C1E1C] hover:bg-[#F3F1EA] disabled:opacity-45 cursor-pointer"
                     >
                       Anterior
                     </button>
                     <button
                       type="button"
                       disabled={auditOffset + AUDIT_PAGE_SIZE >= auditTotal || auditLogsLoading}
-                      onClick={() => loadAuditLogs(auditOffset + AUDIT_PAGE_SIZE)}
-                      className="rounded-xl border border-[#D8D4C8] px-3.5 py-1.5 text-sm font-medium text-[#1C1E1C] hover:bg-[#F3F1EA] disabled:opacity-45 cursor-pointer"
+                      onClick={() =>
+                        loadAuditLogs(auditOffset + AUDIT_PAGE_SIZE, appliedAuditFilters)
+                      }
+                      className="flex-1 sm:flex-none min-h-[40px] rounded-xl border border-[#D8D4C8] px-3.5 py-1.5 text-sm font-medium text-[#1C1E1C] hover:bg-[#F3F1EA] disabled:opacity-45 cursor-pointer"
                     >
                       Siguiente
                     </button>
