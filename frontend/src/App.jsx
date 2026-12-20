@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8080";
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const AUDIT_PAGE_SIZE = 20;
+const EMPTY_AUDIT_FILTERS = { action: "", actor_id: "", from: "", to: "" };
+
+const TEMPLATE_AUTO_VARS = [
+  { key: "caratula", desc: "Carátula del expediente seleccionado" },
+  { key: "referencia", desc: "Código de referencia del expediente" },
+  { key: "cliente", desc: "Nombre del último cliente con enlace activo" },
+  { key: "dni", desc: "DNI del cliente" },
+  { key: "fecha", desc: "Fecha local actual (DD/MM/AAAA)" },
+  { key: "abogado", desc: "Nombre o correo del profesional" },
+  { key: "abogado_dni", desc: "DNI cargado en Mi cuenta" },
+  { key: "estudio", desc: "Nombre del estudio jurídico" },
+];
 
 function formatDateTime(iso) {
   if (!iso) return "—";
@@ -20,6 +34,20 @@ function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function isIsoExpired(iso) {
+  if (!iso) return false;
+  const ts = new Date(iso).getTime();
+  return !Number.isNaN(ts) && ts <= Date.now();
+}
+
+function sanitizeDniInput(raw) {
+  return String(raw || "").replace(/\D/g, "").slice(0, 8);
+}
+
+function isValidOptionalDni(dni) {
+  return dni === "" || (dni.length >= 7 && dni.length <= 8 && /^\d+$/.test(dni));
 }
 
 function getInitials(fullName, email) {
@@ -47,6 +75,12 @@ function safeHeaderFilename(rawName) {
     .replace(/[\\/:*?"<>|\r\n]/g, "_")
     .trim();
   return clean || fallback;
+}
+
+function extractFilenameFromDisposition(headerValue, fallback) {
+  if (!headerValue) return fallback;
+  const match = headerValue.match(/filename="?([^"]+)"?/i);
+  return match && match[1] ? match[1] : fallback;
 }
 
 async function parseJsonSafe(res) {
@@ -226,12 +260,22 @@ const AUDIT_ACTION_META = {
   "case.emergency_access_ended": { label: "Emergencia finalizada", critical: false },
   "case.created": { label: "Expediente creado", critical: false },
   "case.closed": { label: "Expediente cerrado", critical: false },
+  "case.client_status_updated": { label: "Estado para cliente actualizado", critical: false },
   "case.permission_granted": { label: "Permiso otorgado", critical: false },
   "case.permission_revoked": { label: "Permiso revocado", critical: false },
   "document.uploaded": { label: "Documento subido", critical: false },
   "document.downloaded": { label: "Documento descargado", critical: false },
   "document.updated": { label: "Documento reemplazado", critical: false },
   "document.deleted": { label: "Documento eliminado", critical: true },
+  "document.visibility_updated": { label: "Visibilidad de cliente modificada", critical: false },
+  "portal.link_created": { label: "Enlace de portal creado", critical: false },
+  "portal.link_revoked": { label: "Enlace de portal revocado", critical: false },
+  "portal.accessed": { label: "Portal abierto por cliente", critical: false },
+  "portal.document_downloaded": { label: "Descarga desde portal cliente", critical: false },
+  "template.created": { label: "Plantilla creada", critical: false },
+  "template.updated": { label: "Plantilla actualizada", critical: false },
+  "template.deleted": { label: "Plantilla eliminada", critical: true },
+  "template.rendered": { label: "Escrito generado desde plantilla", critical: false },
   "deadline.created": { label: "Plazo agendado", critical: false },
   "deadline.completed": { label: "Plazo cumplido", critical: false },
   "deadline.alert_sent": { label: "Alerta de plazo enviada", critical: false },
@@ -250,10 +294,264 @@ function getAuditActionMeta(action) {
   return { label: action || "Evento", critical: false };
 }
 
-const AUDIT_PAGE_SIZE = 20;
-const EMPTY_AUDIT_FILTERS = { action: "", actor_id: "", from: "", to: "" };
+function getAuditActorDisplay(log) {
+  if (log.actor_name) return log.actor_name;
+  if (log.actor_email) return log.actor_email;
+  if (log.action === "portal.accessed" || log.action === "portal.document_downloaded") {
+    return "Cliente (Portal)";
+  }
+  return "Sistema (Worker)";
+}
+
+// ============================================================================
+// PORTAL DE CLIENTE "CERO FRICCION" (MODO OBSERVADOR SIN CUENTA — ITEM 16)
+// ============================================================================
+function ClientPortalView({ portalToken, onExit }) {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [portalData, setPortalData] = useState(null);
+  const [downloadingId, setDownloadingId] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    const loadPortal = async () => {
+      setLoading(true);
+      setError("");
+      try {
+        const res = await fetch(`${API_BASE}/portal/${encodeURIComponent(portalToken)}`, {
+          method: "GET",
+          referrerPolicy: "no-referrer",
+          cache: "no-store",
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(data.error || "El enlace es inválido, fue revocado o ya expiró.");
+        }
+        if (active) setPortalData(data);
+      } catch (err) {
+        if (active) setError(err.message || "No se pudo consultar el portal del cliente.");
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    loadPortal();
+    return () => {
+      active = false;
+    };
+  }, [portalToken]);
+
+  const handlePortalDownload = async (doc) => {
+    setError("");
+    setNotice("");
+    setDownloadingId(doc.id);
+    try {
+      const res = await fetch(
+        `${API_BASE}/portal/${encodeURIComponent(portalToken)}/documents/${doc.id}`,
+        {
+          method: "GET",
+          referrerPolicy: "no-referrer",
+          cache: "no-store",
+        }
+      );
+      if (!res.ok) {
+        const data = await parseJsonSafe(res);
+        throw new Error(data.error || "No se pudo descargar el documento.");
+      }
+      const watermarked = res.headers.get("X-Document-Watermarked") === "true";
+      const downloadName = extractFilenameFromDisposition(
+        res.headers.get("Content-Disposition"),
+        doc.filename || "documento"
+      );
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = downloadName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      if (watermarked) {
+        setNotice(`"${downloadName}" descargado con marca de agua de trazabilidad.`);
+      }
+    } catch (err) {
+      setError(err.message || "No se pudo descargar el documento.");
+    } finally {
+      setDownloadingId("");
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F7F6F2] text-[#1C1E1C] flex flex-col">
+      <header className="bg-[#121614] text-[#F7F6F2] border-b border-white/10">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-[11px] uppercase tracking-[0.22em] text-[#C2A66B]">
+              Portal de consulta de cliente · Solo lectura
+            </p>
+            <div className="flex flex-wrap items-baseline gap-2.5 mt-0.5">
+              <h1 className="font-editorial text-3xl font-medium text-[#F7F6F2]">Lacre</h1>
+              {portalData?.tenant_name && (
+                <span className="text-sm text-[#C9CFC7] truncate">
+                  · {portalData.tenant_name}
+                </span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onExit}
+            className="shrink-0 rounded-xl border border-white/15 bg-white/[0.05] hover:bg-white/[0.12] px-3.5 py-2 text-xs font-medium text-[#E6EAE4] transition-colors cursor-pointer"
+          >
+            Acceso del estudio
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-6">
+        {loading ? (
+          <div className="rounded-2xl border border-[#E4E1D8] bg-white p-8 text-center">
+            <p className="text-base text-[#444A43]">Verificando enlace seguro...</p>
+          </div>
+        ) : error && !portalData ? (
+          <div className="rounded-2xl border border-[#E3C1C6] bg-[#F9ECEE] p-6 sm:p-8 space-y-3">
+            <h2 className="font-editorial text-2xl sm:text-3xl font-medium text-[#7D222D]">
+              Enlace no disponible
+            </h2>
+            <p className="text-[15px] text-[#6E232C]">{error}</p>
+            <p className="text-sm text-[#6E232C]/85">
+              Si necesitás volver a consultar el expediente, solicitale un nuevo enlace temporal a tu abogado.
+            </p>
+          </div>
+        ) : (
+          <>
+            {error && (
+              <div className="rounded-xl border border-[#E3C1C6] bg-[#F9ECEE] px-4 py-3 text-sm text-[#7D222D]">
+                {error}
+              </div>
+            )}
+            {notice && (
+              <div className="rounded-xl border border-[#C8D4C2] bg-[#EEF2EB] px-4 py-3 text-sm text-[#3E5236]">
+                {notice}
+              </div>
+            )}
+
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-7 space-y-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-block rounded-md border border-[#C8D4C2] bg-[#EEF2EB] px-2.5 py-0.5 text-xs font-semibold text-[#3E5236]">
+                  {portalData?.case?.status === "closed" ? "Expediente cerrado" : "Expediente en curso"}
+                </span>
+                <span className="text-xs text-[#4A5049]">
+                  Enlace vigente hasta:{" "}
+                  <strong className="font-code font-medium text-[#1C1E1C]">
+                    {formatDateTime(portalData?.expires_at)}
+                  </strong>
+                </span>
+              </div>
+
+              <div>
+                {portalData?.client_name && (
+                  <p className="text-sm text-[#444A43]">
+                    Hola, <strong className="font-medium text-[#1C1E1C]">{portalData.client_name}</strong>
+                  </p>
+                )}
+                <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C] mt-1 break-words">
+                  {portalData?.case?.title}
+                </h2>
+                {portalData?.case?.reference_code && (
+                  <p className="mt-2 inline-block font-code text-xs rounded-md border border-[#DCD8CC] bg-[#FCFBF9] px-2.5 py-1 text-[#3B403A]">
+                    Referencia: {portalData.case.reference_code}
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] p-4 sm:p-5">
+                <p className="text-xs uppercase tracking-wider text-[#4A5049] font-medium">
+                  Estado actual informado por el estudio
+                </p>
+                <p className="mt-1.5 text-base text-[#1C1E1C] whitespace-pre-wrap leading-relaxed">
+                  {portalData?.case?.client_status_note || "En trámite"}
+                </p>
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-7 space-y-4">
+              <div>
+                <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                  Documentación compartida ({portalData?.documents?.length || 0})
+                </h3>
+                <p className="text-sm text-[#444A43] mt-0.5">
+                  Solo se muestran los archivos habilitados por tu abogado. Los PDFs se descargan con sello de trazabilidad.
+                </p>
+              </div>
+
+              {!portalData?.documents?.length ? (
+                <p className="text-[15px] text-[#4A5049] py-2">
+                  Por el momento no hay documentos compartidos para descarga en este expediente.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {portalData.documents.map((doc) => (
+                    <div
+                      key={doc.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-base font-medium text-[#1C1E1C] break-words">
+                          {doc.filename}
+                        </p>
+                        <p className="text-sm text-[#444A43] mt-0.5">
+                          {formatBytes(doc.size_bytes)} · {formatDateTime(doc.created_at)}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={downloadingId === doc.id}
+                        onClick={() => handlePortalDownload(doc)}
+                        className="w-full sm:w-auto min-h-[42px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-4 py-2 text-sm font-medium shrink-0 transition-colors cursor-pointer"
+                      >
+                        {downloadingId === doc.id ? "Descargando..." : "Descargar"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+      </main>
+
+      <footer className="py-5 text-center text-xs text-[#6B716A]">
+        Acceso seguro de solo lectura · Cifrado AES-256-GCM · Trazabilidad auditada
+      </footer>
+    </div>
+  );
+}
 
 export default function App() {
+  const [portalToken, setPortalToken] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get("portal") || "").trim();
+  });
+
+  if (portalToken) {
+    return (
+      <ClientPortalView
+        portalToken={portalToken}
+        onExit={() => {
+          window.history.replaceState({}, document.title, window.location.pathname);
+          setPortalToken("");
+        }}
+      />
+    );
+  }
+
+  return <LacreWorkspace />;
+}
+
+function LacreWorkspace() {
   const [token, setToken] = useState(() => localStorage.getItem("lacre_token") || "");
   const [role, setRole] = useState(() => localStorage.getItem("lacre_role") || "");
   const [userEmail, setUserEmail] = useState(() => localStorage.getItem("lacre_email") || "");
@@ -281,10 +579,11 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
 
-  // Mi cuenta y perfil (008)
+  // Mi cuenta y perfil (incluye DNI para marca de agua — Item 19)
   const [accountInfo, setAccountInfo] = useState(null);
   const [profileName, setProfileName] = useState("");
   const [profileAvatar, setProfileAvatar] = useState("");
+  const [profileDni, setProfileDni] = useState("");
   const [profileSaving, setProfileSaving] = useState(false);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -301,7 +600,7 @@ export default function App() {
   const [newDomain, setNewDomain] = useState("");
   const [domainBusy, setDomainBusy] = useState(false);
 
-  // Expedientes, documentos y permisos
+  // Expedientes, documentos, visibilidad y permisos
   const [cases, setCases] = useState([]);
   const [caseSearch, setCaseSearch] = useState("");
   const [selectedCase, setSelectedCase] = useState(null);
@@ -309,9 +608,43 @@ export default function App() {
   const [casePermissions, setCasePermissions] = useState([]);
   const [newCaseTitle, setNewCaseTitle] = useState("");
   const [newCaseRef, setNewCaseRef] = useState("");
+  const [newCaseStatusNote, setNewCaseStatusNote] = useState("En trámite");
   const [uploading, setUploading] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [replacingDocId, setReplacingDocId] = useState("");
+  const [togglingVisibilityId, setTogglingVisibilityId] = useState("");
+
+  // Portal de cliente y Magic Links (Item 16)
+  const [caseStatusDraft, setCaseStatusDraft] = useState("");
+  const [caseStatusSaving, setCaseStatusSaving] = useState(false);
+  const [caseMagicLinks, setCaseMagicLinks] = useState([]);
+  const [magicLinksLoading, setMagicLinksLoading] = useState(false);
+  const [mlClientName, setMlClientName] = useState("");
+  const [mlClientDni, setMlClientDni] = useState("");
+  const [mlHours, setMlHours] = useState(72);
+  const [mlSendEmail, setMlSendEmail] = useState("");
+  const [mlSaving, setMlSaving] = useState(false);
+  const [latestMagicLink, setLatestMagicLink] = useState(null);
+  const [copiedPortalUrl, setCopiedPortalUrl] = useState(false);
+
+  // Plantillas cifradas y renderizador determinista (Item 18)
+  const [templates, setTemplates] = useState([]);
+  const [templatesLoading, setTemplatesLoading] = useState(false);
+  const [templateSearch, setTemplateSearch] = useState("");
+  const [selectedTemplate, setSelectedTemplate] = useState(null);
+  const [templateDetailLoading, setTemplateDetailLoading] = useState(false);
+  const [tplEditorMode, setTplEditorMode] = useState("view"); // "view" | "create" | "edit"
+  const [tplTitle, setTplTitle] = useState("");
+  const [tplCategory, setTplCategory] = useState("General");
+  const [tplContent, setTplContent] = useState("");
+  const [tplSaving, setTplSaving] = useState(false);
+  const [renderCaseId, setRenderCaseId] = useState("");
+  const [renderVars, setRenderVars] = useState({});
+  const [renderSaveToCase, setRenderSaveToCase] = useState(false);
+  const [renderFilename, setRenderFilename] = useState("");
+  const [renderBusy, setRenderBusy] = useState(false);
+  const [renderOutput, setRenderOutput] = useState(null);
+  const [copiedRenderText, setCopiedRenderText] = useState(false);
 
   // Auditoría SHA-256
   const [auditLogs, setAuditLogs] = useState([]);
@@ -364,7 +697,6 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
-  // Bloqueo de scroll y tecla Escape cuando el drawer móvil está abierto
   useEffect(() => {
     if (!mobileMenuOpen) {
       document.body.style.overflow = "";
@@ -393,6 +725,7 @@ export default function App() {
     setAccountInfo(null);
     setProfileName("");
     setProfileAvatar("");
+    setProfileDni("");
     setTeamMembers([]);
     setAllowedDomains([]);
     setNewDomain("");
@@ -401,6 +734,12 @@ export default function App() {
     setSelectedCase(null);
     setDocuments([]);
     setCasePermissions([]);
+    setCaseMagicLinks([]);
+    setLatestMagicLink(null);
+    setCaseStatusDraft("");
+    setTemplates([]);
+    setSelectedTemplate(null);
+    setRenderOutput(null);
     setAdminDirectory([]);
     setDeadlines([]);
     setAuditLogs([]);
@@ -420,10 +759,11 @@ export default function App() {
 
   const authFetch = useCallback(
     async (path, options = {}) => {
-      const headers = { ...(options.headers || {}) };
+      const { autoLogoutOn401 = true, ...fetchOpts } = options;
+      const headers = { ...(fetchOpts.headers || {}) };
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
-      if (res.status === 401) {
+      const res = await fetch(`${API_BASE}${path}`, { ...fetchOpts, headers });
+      if (res.status === 401 && autoLogoutOn401) {
         handleLogout("Tu sesión expiró. Ingresá nuevamente para continuar.");
         throw new Error("Sesión expirada");
       }
@@ -441,6 +781,7 @@ export default function App() {
       setAccountInfo(data);
       setProfileName(data.full_name || "");
       setProfileAvatar(data.avatar_data || "");
+      setProfileDni(data.dni || "");
       if (data.email) {
         setUserEmail(data.email);
         localStorage.setItem("lacre_email", data.email);
@@ -475,6 +816,7 @@ export default function App() {
       });
       const writable = list.filter((c) => c.access_level !== "viewer");
       setDlCaseId((prev) => (writable.some((c) => c.id === prev) ? prev : writable[0]?.id ?? ""));
+      setRenderCaseId((prev) => (list.some((c) => c.id === prev) ? prev : list[0]?.id ?? ""));
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
@@ -499,18 +841,83 @@ export default function App() {
   );
 
   const loadCasePermissions = useCallback(
-    async (caseObj) => {
-      if (!caseObj || caseObj.access_level !== "owner") {
+    async (caseId, accessLevel) => {
+      if (!caseId || accessLevel !== "owner") {
         setCasePermissions([]);
         return;
       }
       try {
-        const res = await authFetch(`/cases/${caseObj.id}/permissions`);
+        const res = await authFetch(`/cases/${caseId}/permissions`);
         const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || "No se pudieron cargar los permisos");
         setCasePermissions(data.permissions || []);
       } catch (err) {
         if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+      }
+    },
+    [authFetch]
+  );
+
+  const loadCaseMagicLinks = useCallback(
+    async (caseId) => {
+      if (!caseId) {
+        setCaseMagicLinks([]);
+        return;
+      }
+      setMagicLinksLoading(true);
+      try {
+        const res = await authFetch(`/cases/${caseId}/magic-links`);
+        const data = await parseJsonSafe(res);
+        if (!res.ok) throw new Error(data.error || "No se pudieron cargar los enlaces de cliente");
+        setCaseMagicLinks(data.magic_links || []);
+      } catch (err) {
+        if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+      } finally {
+        setMagicLinksLoading(false);
+      }
+    },
+    [authFetch]
+  );
+
+  const loadTemplates = useCallback(async () => {
+    setTemplatesLoading(true);
+    try {
+      const res = await authFetch("/templates");
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudieron cargar las plantillas");
+      setTemplates(data.templates || []);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setTemplatesLoading(false);
+    }
+  }, [authFetch]);
+
+  const loadTemplateDetail = useCallback(
+    async (tplId) => {
+      if (!tplId) {
+        setSelectedTemplate(null);
+        return;
+      }
+      setTemplateDetailLoading(true);
+      try {
+        const res = await authFetch(`/templates/${tplId}`);
+        const data = await parseJsonSafe(res);
+        if (!res.ok) throw new Error(data.error || "No se pudo abrir la plantilla");
+        setSelectedTemplate(data);
+        setRenderFilename(`${(data.title || "escrito").trim()}.txt`);
+        setRenderOutput(null);
+        setRenderVars((prev) => {
+          const next = {};
+          for (const v of data.variables || []) {
+            next[v] = prev[v] || "";
+          }
+          return next;
+        });
+      } catch (err) {
+        if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+      } finally {
+        setTemplateDetailLoading(false);
       }
     },
     [authFetch]
@@ -599,6 +1006,7 @@ export default function App() {
     loadTeamMembers();
     loadCases();
     loadDeadlines();
+    loadTemplates();
     if (role === "admin") {
       loadInvitations();
       loadAllowedDomains();
@@ -611,20 +1019,32 @@ export default function App() {
     loadTeamMembers,
     loadCases,
     loadDeadlines,
+    loadTemplates,
     loadInvitations,
     loadAllowedDomains,
     loadAdminDirectory,
   ]);
 
+  const selectedCaseId = selectedCase?.id || "";
+  const selectedCaseAccess = selectedCase?.access_level || "";
+
   useEffect(() => {
-    if (token && selectedCase?.id) {
-      loadDocuments(selectedCase.id);
-      loadCasePermissions(selectedCase);
+    if (token && selectedCaseId) {
+      loadDocuments(selectedCaseId);
+      loadCasePermissions(selectedCaseId, selectedCaseAccess);
+      loadCaseMagicLinks(selectedCaseId);
+      setLatestMagicLink(null);
     } else {
       setDocuments([]);
       setCasePermissions([]);
+      setCaseMagicLinks([]);
+      setLatestMagicLink(null);
     }
-  }, [token, selectedCase, loadDocuments, loadCasePermissions]);
+  }, [token, selectedCaseId, selectedCaseAccess, loadDocuments, loadCasePermissions, loadCaseMagicLinks]);
+
+  useEffect(() => {
+    setCaseStatusDraft(selectedCase?.client_status_note || "En trámite");
+  }, [selectedCase?.id, selectedCase?.client_status_note]);
 
   useEffect(() => {
     if (token && role === "admin" && activeTab === "audit") {
@@ -644,6 +1064,18 @@ export default function App() {
       return haystack.includes(q);
     });
   }, [cases, caseSearch]);
+
+  const filteredTemplates = useMemo(() => {
+    const q = templateSearch.trim().toLowerCase();
+    if (!q) return templates;
+    return templates.filter((t) => {
+      const haystack = [t.title, t.category, t.created_by_name, t.created_by_email]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [templates, templateSearch]);
 
   const urgentDeadlinesCount = useMemo(() => {
     const cutoff = Date.now() + 48 * 60 * 60 * 1000;
@@ -665,6 +1097,14 @@ export default function App() {
       return true;
     });
   }, [deadlines, deadlineFilter]);
+
+  // === FIN PASADA 1 (pegar Pasada 2 justo debajo de esta linea) ===
+const otherMembers = teamMembers.filter((m) => !m.is_self);
+  const writableCases = cases.filter((c) => c.access_level !== "viewer");
+  const canUploadSelected =
+    Boolean(selectedCase) &&
+    selectedCase.access_level !== "viewer" &&
+    selectedCase.access_level !== "none";
 
   // --- Handlers de autenticación ---
   const handleLogin = async (e) => {
@@ -733,7 +1173,7 @@ export default function App() {
     }
   };
 
-  // --- Handlers de cuenta y perfil ---
+  // --- Handlers de cuenta y perfil (con DNI para marca de agua) ---
   const handleAvatarSelect = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
@@ -754,6 +1194,11 @@ export default function App() {
   const handleSaveProfile = async (e) => {
     e.preventDefault();
     clearFeedback();
+    const cleanDni = sanitizeDniInput(profileDni);
+    if (!isValidOptionalDni(cleanDni)) {
+      setErrorMsg("El DNI debe contener entre 7 y 8 números (o dejarse vacío).");
+      return;
+    }
     setProfileSaving(true);
     try {
       const res = await authFetch("/account/profile", {
@@ -762,6 +1207,7 @@ export default function App() {
         body: JSON.stringify({
           full_name: profileName.trim(),
           avatar_data: profileAvatar,
+          dni: cleanDni,
         }),
       });
       const data = await parseJsonSafe(res);
@@ -769,11 +1215,17 @@ export default function App() {
 
       setAccountInfo((prev) =>
         prev
-          ? { ...prev, full_name: data.full_name || "", avatar_data: data.avatar_data || "" }
+          ? {
+              ...prev,
+              full_name: data.full_name || "",
+              avatar_data: data.avatar_data || "",
+              dni: data.dni || "",
+            }
           : prev
       );
       setProfileName(data.full_name || "");
       setProfileAvatar(data.avatar_data || "");
+      setProfileDni(data.dni || "");
       setSuccessMsg("Perfil actualizado correctamente y registrado en auditoría.");
       await Promise.all([loadTeamMembers(), loadCases()]);
       if (selectedCase?.id) await loadDocuments(selectedCase.id);
@@ -798,13 +1250,21 @@ export default function App() {
 
     setPwSaving(true);
     try {
+      // autoLogoutOn401: false evita cerrar sesión si se ingresó mal la contraseña actual
       const res = await authFetch("/account/password", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ current_password: currentPw, new_password: newPw }),
+        autoLogoutOn401: false,
       });
       const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.error || "No se pudo actualizar la contraseña");
+      if (!res.ok) {
+        if (res.status === 401 && /token|bearer|expirad/i.test(data.error || "")) {
+          handleLogout("Tu sesión expiró. Ingresá nuevamente para continuar.");
+          return;
+        }
+        throw new Error(data.error || "No se pudo actualizar la contraseña");
+      }
       setCurrentPw("");
       setNewPw("");
       setConfirmNewPw("");
@@ -816,7 +1276,7 @@ export default function App() {
     }
   };
 
-  // --- Handlers de expedientes, permisos y documentos ---
+  // --- Handlers de expedientes, estado de cliente y permisos ---
   const handleSelectCase = (caseObj) => {
     setSelectedCase(caseObj);
     if (window.innerWidth < 1024 && caseDetailRef.current) {
@@ -837,18 +1297,55 @@ export default function App() {
         body: JSON.stringify({
           title: newCaseTitle.trim(),
           reference_code: newCaseRef.trim(),
+          client_status_note: newCaseStatusNote.trim() || "En trámite",
         }),
       });
       const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "Error al crear expediente");
       setNewCaseTitle("");
       setNewCaseRef("");
+      setNewCaseStatusNote("En trámite");
       setShowNewCaseFormMobile(false);
       setSuccessMsg(`Expediente "${data.title}" creado bajo tu titularidad exclusiva.`);
       await loadCases();
       if (role === "admin") await loadAdminDirectory();
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  };
+
+  const handleSaveCaseClientStatus = async (e) => {
+    e.preventDefault();
+    if (!selectedCase) return;
+    clearFeedback();
+    const note = caseStatusDraft.trim();
+    if (!note || note.length > 500) {
+      setErrorMsg("El estado para el cliente debe tener entre 1 y 500 caracteres.");
+      return;
+    }
+    setCaseStatusSaving(true);
+    try {
+      const res = await authFetch(`/cases/${selectedCase.id}/client-status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_status_note: note }),
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo actualizar el estado visible");
+
+      setCases((prev) =>
+        prev.map((c) =>
+          c.id === selectedCase.id ? { ...c, client_status_note: data.client_status_note } : c
+        )
+      );
+      setSelectedCase((prev) =>
+        prev ? { ...prev, client_status_note: data.client_status_note } : prev
+      );
+      setSuccessMsg("Estado visible para el cliente actualizado y registrado en auditoría.");
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setCaseStatusSaving(false);
     }
   };
 
@@ -900,7 +1397,7 @@ export default function App() {
       setSuccessMsg(
         `Permiso de ${permLevel === "editor" ? "Editor" : "Observador"} otorgado a ${data.grantee_email}.`
       );
-      await loadCasePermissions(selectedCase);
+      await loadCasePermissions(selectedCase.id, selectedCase.access_level);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     } finally {
@@ -918,15 +1415,24 @@ export default function App() {
       const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || "No se pudo revocar el permiso");
       setSuccessMsg("Permiso revocado inmediatamente.");
-      await loadCasePermissions(selectedCase);
+      await loadCasePermissions(selectedCase.id, selectedCase.access_level);
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
   };
 
+  // --- Handlers de documentos cifrados ---
   const uploadFileToSelectedCase = async (file) => {
     if (!file || !selectedCase) return;
     clearFeedback();
+    if (file.size === 0) {
+      setErrorMsg("El archivo seleccionado está vacío.");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setErrorMsg(`El archivo supera el límite máximo permitido (${formatBytes(MAX_UPLOAD_BYTES)}).`);
+      return;
+    }
     setUploading(true);
     try {
       const res = await authFetch(`/cases/${selectedCase.id}/documents`, {
@@ -967,6 +1473,14 @@ export default function App() {
     e.target.value = "";
     if (!file) return;
     clearFeedback();
+    if (file.size === 0) {
+      setErrorMsg("El archivo seleccionado está vacío.");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setErrorMsg(`El archivo supera el límite máximo permitido (${formatBytes(MAX_UPLOAD_BYTES)}).`);
+      return;
+    }
     setReplacingDocId(doc.id);
     try {
       const res = await authFetch(`/documents/${doc.id}`, {
@@ -985,6 +1499,34 @@ export default function App() {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     } finally {
       setReplacingDocId("");
+    }
+  };
+
+  const handleToggleDocVisibility = async (doc) => {
+    clearFeedback();
+    const nextVisible = !doc.client_visible;
+    setTogglingVisibilityId(doc.id);
+    try {
+      const res = await authFetch(`/documents/${doc.id}/visibility`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_visible: nextVisible }),
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo cambiar la visibilidad");
+
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === doc.id ? { ...d, client_visible: data.client_visible } : d))
+      );
+      setSuccessMsg(
+        data.client_visible
+          ? `"${doc.filename}" ahora es visible en el Portal de Cliente.`
+          : `"${doc.filename}" volvió a ser interno del estudio.`
+      );
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setTogglingVisibilityId("");
     }
   };
 
@@ -1013,18 +1555,281 @@ export default function App() {
         const data = await parseJsonSafe(res);
         throw new Error(data.error || "No se pudo descargar el documento");
       }
+      const watermarked = res.headers.get("X-Document-Watermarked") === "true";
+      const downloadName = extractFilenameFromDisposition(
+        res.headers.get("Content-Disposition"),
+        doc.filename || doc.original_name || "documento"
+      );
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = doc.filename || doc.original_name || "documento";
+      a.download = downloadName;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
+
+      if (watermarked) {
+        setSuccessMsg(
+          accountInfo?.dni
+            ? `"${downloadName}" descargado con marca de agua diagonal (DNI ${accountInfo.dni}).`
+            : `"${downloadName}" descargado con marca de agua. Tip: cargá tu DNI en Mi cuenta para incluirlo en el sello.`
+        );
+      }
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
     }
+  };
+
+  // --- Handlers de Portal de Cliente / Magic Links (Item 16) ---
+  const handleCreateMagicLink = async (e) => {
+    e.preventDefault();
+    if (!selectedCase) return;
+    clearFeedback();
+    const cleanName = mlClientName.trim() || "Cliente";
+    const cleanDni = sanitizeDniInput(mlClientDni);
+    if (!isValidOptionalDni(cleanDni)) {
+      setErrorMsg("El DNI del cliente debe tener entre 7 y 8 números (o dejarse vacío).");
+      return;
+    }
+
+    setMlSaving(true);
+    try {
+      const payload = {
+        client_name: cleanName,
+        client_dni: cleanDni,
+        hours: Math.min(720, Math.max(1, Number(mlHours) || 72)),
+      };
+      if (mlSendEmail.trim()) {
+        payload.send_to_email = mlSendEmail.trim();
+      }
+      if (caseStatusDraft.trim()) {
+        payload.client_status_note = caseStatusDraft.trim();
+      }
+
+      const res = await authFetch(`/cases/${selectedCase.id}/magic-links`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo generar el enlace del portal");
+
+      const localPortalUrl = `${window.location.origin}${window.location.pathname}?portal=${data.token}`;
+      setLatestMagicLink({ ...data, local_url: localPortalUrl });
+      setCopiedPortalUrl(false);
+      setMlClientName("");
+      setMlClientDni("");
+      setMlSendEmail("");
+      setSuccessMsg(
+        payload.send_to_email
+          ? `Enlace de solo lectura generado y enviado por correo a ${payload.send_to_email}.`
+          : "Enlace de solo lectura generado. Copialo ahora porque el token no se vuelve a mostrar."
+      );
+      await loadCaseMagicLinks(selectedCase.id);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setMlSaving(false);
+    }
+  };
+
+  const handleRevokeMagicLink = async (linkId) => {
+    if (!selectedCase) return;
+    clearFeedback();
+    try {
+      const res = await authFetch(`/cases/${selectedCase.id}/magic-links/${linkId}`, {
+        method: "DELETE",
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo revocar el enlace");
+      if (latestMagicLink?.id === linkId) setLatestMagicLink(null);
+      setSuccessMsg("Enlace de cliente revocado inmediatamente.");
+      await loadCaseMagicLinks(selectedCase.id);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  };
+
+  const handleCopyPortalUrl = async (url) => {
+    const ok = await copyTextToClipboard(url);
+    if (!ok) {
+      setErrorMsg("No se pudo copiar el enlace al portapapeles.");
+      return;
+    }
+    setCopiedPortalUrl(true);
+    setTimeout(() => setCopiedPortalUrl(false), 2000);
+  };
+
+  // --- Handlers de Plantillas cifradas (Item 18) ---
+  const handleSelectTemplate = async (tplSummary) => {
+    clearFeedback();
+    setTplEditorMode("view");
+    await loadTemplateDetail(tplSummary.id);
+  };
+
+  const handleStartCreateTemplate = () => {
+    clearFeedback();
+    setTplEditorMode("create");
+    setTplTitle("");
+    setTplCategory("Escritos judiciales");
+    setTplContent(
+      "PROMUEVE DEMANDA / PRESENTA ESCRITO\n\n" +
+        "Expediente: {{caratula}} ({{referencia}})\n" +
+        "Estudio: {{estudio}}\n" +
+        "Fecha: {{fecha}}\n\n" +
+        "Sr. Juez:\n\n" +
+        "{{abogado}} (DNI {{abogado_dni}}), en representación de {{cliente}} (DNI {{dni}}), a V.S. respetuosamente dice:\n\n" +
+        "I. OBJETO\n...\n"
+    );
+    setRenderOutput(null);
+  };
+
+  const handleStartEditTemplate = () => {
+    if (!selectedTemplate) return;
+    clearFeedback();
+    setTplTitle(selectedTemplate.title || "");
+    setTplCategory(selectedTemplate.category || "General");
+    setTplContent(selectedTemplate.content || "");
+    setTplEditorMode("edit");
+  };
+
+  const handleSaveTemplate = async (e) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!tplTitle.trim() || !tplContent.trim()) {
+      setErrorMsg("Completá título y contenido de la plantilla.");
+      return;
+    }
+    setTplSaving(true);
+    try {
+      const isEdit = tplEditorMode === "edit" && selectedTemplate?.id;
+      const url = isEdit ? `/templates/${selectedTemplate.id}` : "/templates";
+      const method = isEdit ? "PUT" : "POST";
+      const res = await authFetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: tplTitle.trim(),
+          category: tplCategory.trim() || "General",
+          content: tplContent,
+        }),
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo guardar la plantilla");
+
+      setSuccessMsg(
+        isEdit
+          ? `Plantilla "${data.title}" actualizada y re-cifrada con AES-256-GCM.`
+          : `Plantilla "${data.title}" cifrada y guardada en la bóveda.`
+      );
+      setTplEditorMode("view");
+      await loadTemplates();
+      await loadTemplateDetail(data.id);
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setTplSaving(false);
+    }
+  };
+
+  const handleDeleteTemplate = async (tpl) => {
+    if (!window.confirm(`¿Eliminar la plantilla "${tpl.title}"? Quedará asentado en auditoría.`)) {
+      return;
+    }
+    clearFeedback();
+    try {
+      const res = await authFetch(`/templates/${tpl.id}`, { method: "DELETE" });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo eliminar la plantilla");
+      setSuccessMsg(`Plantilla "${tpl.title}" eliminada.`);
+      if (selectedTemplate?.id === tpl.id) {
+        setSelectedTemplate(null);
+        setRenderOutput(null);
+        setTplEditorMode("view");
+      }
+      await loadTemplates();
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    }
+  };
+
+  const handleRenderTemplate = async (e) => {
+    e.preventDefault();
+    if (!selectedTemplate?.id) return;
+    clearFeedback();
+    if (renderSaveToCase && !renderCaseId) {
+      setErrorMsg("Seleccioná un expediente para guardar el escrito en la bóveda.");
+      return;
+    }
+
+    setRenderBusy(true);
+    try {
+      const cleanedVars = {};
+      for (const [k, v] of Object.entries(renderVars)) {
+        const trimmed = String(v || "").trim();
+        if (trimmed) cleanedVars[k] = trimmed;
+      }
+
+      const payload = {
+        case_id: renderCaseId || "",
+        variables: cleanedVars,
+        save_to_case: renderSaveToCase,
+      };
+      if (renderSaveToCase && renderFilename.trim()) {
+        payload.filename = renderFilename.trim();
+      }
+
+      const res = await authFetch(`/templates/${selectedTemplate.id}/render`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo generar el escrito");
+
+      setRenderOutput(data);
+      if (data.saved_document_id) {
+        setSuccessMsg("Escrito generado y guardado cifrado en el expediente seleccionado.");
+        if (selectedCase?.id === renderCaseId) {
+          await loadDocuments(renderCaseId);
+        }
+      } else {
+        setSuccessMsg("Escrito generado de forma determinista.");
+      }
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setRenderBusy(false);
+    }
+  };
+
+  const handleCopyRenderedText = async () => {
+    if (!renderOutput?.rendered_text) return;
+    const ok = await copyTextToClipboard(renderOutput.rendered_text);
+    if (!ok) {
+      setErrorMsg("No se pudo copiar el texto al portapapeles.");
+      return;
+    }
+    setCopiedRenderText(true);
+    setTimeout(() => setCopiedRenderText(false), 1800);
+  };
+
+  const handleDownloadRenderedText = () => {
+    if (!renderOutput?.rendered_text) return;
+    const blob = new Blob([renderOutput.rendered_text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = (renderFilename.trim() || `${renderOutput.title || "escrito"}.txt`).replace(
+      /[\\/:*?"<>|]/g,
+      "_"
+    );
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   };
 
   // --- Handlers de Break-Glass (Modo Emergencia) ---
@@ -1281,7 +2086,6 @@ export default function App() {
 
     return (
       <div className="relative min-h-screen overflow-hidden bg-[#111513] text-[#F7F6F2] flex items-center justify-center p-4 sm:p-6">
-        {/* Halos ambientales detrás del vidrio */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute -top-48 -left-40 h-[62rem] w-[62rem] rounded-full lacre-glow-olive animate-lacre-olive"
@@ -1450,6 +2254,7 @@ export default function App() {
   // ============================================================================
   const navItems = [
     { id: "cases", label: "Expedientes y documentos" },
+    { id: "templates", label: "Plantillas de escritos" },
     { id: "deadlines", label: "Plazos procesales", badge: urgentDeadlinesCount },
     { id: "team", label: role === "admin" ? "Equipo e invitaciones" : "Equipo del estudio" },
     ...(role === "admin"
@@ -1465,10 +2270,6 @@ export default function App() {
       ? "Mi cuenta"
       : navItems.find((item) => item.id === activeTab)?.label || "Lacre";
 
-  const otherMembers = teamMembers.filter((m) => !m.is_self);
-  const writableCases = cases.filter((c) => c.access_level !== "viewer");
-  const canUploadSelected =
-    selectedCase && selectedCase.access_level !== "viewer" && selectedCase.access_level !== "none";
   const displayName = accountInfo?.full_name || userEmail || "Sesión activa";
 
   return (
@@ -1661,7 +2462,8 @@ export default function App() {
           </div>
         )}
 
-        {/* ==================== TAB: EXPEDIENTES ==================== */}
+        {/* === FIN PASADA 2 (pegar Pasada 3 justo debajo de esta linea) === */}
+{/* ==================== TAB: EXPEDIENTES ==================== */}
         {activeTab === "cases" && (
           <div className="space-y-6 sm:space-y-8">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
@@ -1682,7 +2484,7 @@ export default function App() {
               </button>
             </div>
 
-            {/* Nuevo expediente (siempre visible en escritorio, colapsable en móvil) */}
+            {/* Nuevo expediente */}
             <form
               onSubmit={handleCreateCase}
               className={`${
@@ -1716,6 +2518,19 @@ export default function App() {
                     onChange={(e) => setNewCaseRef(e.target.value)}
                     placeholder="Ej. EXP-2026-410"
                     className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base font-code text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    Estado inicial en lenguaje llano (para Portal de Cliente)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={500}
+                    value={newCaseStatusNote}
+                    onChange={(e) => setNewCaseStatusNote(e.target.value)}
+                    placeholder="Ej. En trámite — preparando presentación inicial"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                   />
                 </div>
               </div>
@@ -1825,7 +2640,7 @@ export default function App() {
                 >
                   {!selectedCase ? (
                     <p className="text-[15px] text-[#4A5049]">
-                      Seleccioná un expediente para ver sus documentos y permisos.
+                      Seleccioná un expediente para ver sus documentos, portal de cliente y permisos.
                     </p>
                   ) : (
                     <>
@@ -1870,7 +2685,6 @@ export default function App() {
                           )}
                         </div>
 
-                        {/* Subida rápida (móvil: archivo/PDF + cámara; escritorio: botones + drag & drop) */}
                         {canUploadSelected && (
                           <div className="rounded-xl border border-dashed border-[#C8D4C2] bg-[#F7F9F6] p-3.5 sm:p-4">
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1899,7 +2713,7 @@ export default function App() {
                               </label>
                             </div>
                             <p className="hidden sm:block mt-2 text-xs text-[#4A5049] text-center">
-                              También podés arrastrar y soltar un documento sobre este panel para cifrarlo con AES-256-GCM.
+                              También podés arrastrar y soltar un documento sobre este panel para cifrarlo con AES-256-GCM (máx. 25 MB).
                             </p>
                           </div>
                         )}
@@ -1914,12 +2728,24 @@ export default function App() {
                           documents.map((doc) => {
                             const docName = doc.filename || doc.original_name || "Documento";
                             const docHash = doc.sha256 || doc.sha256_hex || "";
+                            const isVisible = Boolean(doc.client_visible);
                             return (
                               <div
                                 key={doc.id}
                                 className="flex flex-col gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4"
                               >
                                 <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2 mb-1">
+                                    <span
+                                      className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                                        isVisible
+                                          ? "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
+                                          : "bg-[#F2F1EC] text-[#4E544D] border-[#D8D4C8]"
+                                      }`}
+                                    >
+                                      {isVisible ? "Visible en portal cliente" : "Solo interno"}
+                                    </span>
+                                  </div>
                                   <p className="text-base font-medium text-[#1C1E1C] break-words">
                                     {docName}
                                   </p>
@@ -1959,6 +2785,23 @@ export default function App() {
 
                                   {doc.can_edit && (
                                     <>
+                                      <button
+                                        type="button"
+                                        disabled={togglingVisibilityId === doc.id}
+                                        onClick={() => handleToggleDocVisibility(doc)}
+                                        className={`flex-1 sm:flex-none min-h-[42px] rounded-xl border px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                                          isVisible
+                                            ? "border-[#D8D4C8] bg-white text-[#4E544D] hover:bg-[#F3F1EA]"
+                                            : "border-[#3E5236]/50 bg-[#EEF2EB]/60 text-[#3E5236] hover:bg-[#EEF2EB]"
+                                        }`}
+                                      >
+                                        {togglingVisibilityId === doc.id
+                                          ? "Guardando..."
+                                          : isVisible
+                                          ? "Ocultar a cliente"
+                                          : "Compartir a cliente"}
+                                      </button>
+
                                       <label className="flex-1 sm:flex-none min-h-[42px] inline-flex items-center justify-center rounded-xl border border-[#855D1B]/50 text-[#855D1B] hover:bg-[#FBF6EB] px-4 py-2 text-sm font-medium transition-colors cursor-pointer">
                                         {replacingDocId === doc.id ? "Guardando..." : "Reemplazar"}
                                         <input
@@ -1986,6 +2829,205 @@ export default function App() {
                     </>
                   )}
                 </div>
+
+                {/* Portal de Cliente "Cero Fricción" — Magic Links (Item 16) */}
+                {selectedCase && (
+                  <div className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-5">
+                    <div>
+                      <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                        Portal de cliente (solo lectura sin cuenta)
+                      </h3>
+                      <p className="text-sm text-[#444A43] mt-1">
+                        Compartí el estado de la causa en lenguaje llano y únicamente los documentos marcados como visibles para cliente mediante un enlace temporal.
+                      </p>
+                    </div>
+
+                    {/* Estado llano del expediente */}
+                    <form onSubmit={handleSaveCaseClientStatus} className="space-y-3">
+                      <div>
+                        <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                          Estado visible para el cliente
+                        </label>
+                        <textarea
+                          rows={2}
+                          maxLength={500}
+                          disabled={!canUploadSelected}
+                          value={caseStatusDraft}
+                          onChange={(e) => setCaseStatusDraft(e.target.value)}
+                          placeholder="Ej. Demanda presentada. Esperando notificación judicial de audiencia."
+                          className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] disabled:opacity-75 px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                        />
+                      </div>
+                      {canUploadSelected && (
+                        <button
+                          type="submit"
+                          disabled={caseStatusSaving}
+                          className="w-full sm:w-auto min-h-[42px] rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] disabled:opacity-60 px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                        >
+                          {caseStatusSaving ? "Actualizando..." : "Guardar estado para cliente"}
+                        </button>
+                      )}
+                    </form>
+
+                    {/* Generar Magic Link */}
+                    {canUploadSelected && (
+                      <form
+                        onSubmit={handleCreateMagicLink}
+                        className="pt-4 border-t border-[#E4E1D8] grid grid-cols-1 sm:grid-cols-2 gap-4"
+                      >
+                        <div>
+                          <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                            Nombre del cliente
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            maxLength={120}
+                            value={mlClientName}
+                            onChange={(e) => setMlClientName(e.target.value)}
+                            placeholder="Ej. Juan Pérez"
+                            className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                            DNI del cliente (opcional, 7–8 dígitos)
+                          </label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={8}
+                            value={mlClientDni}
+                            onChange={(e) => setMlClientDni(sanitizeDniInput(e.target.value))}
+                            placeholder="Ej. 35123456"
+                            className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base font-code text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                            Vigencia (horas, máx. 720)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={720}
+                            value={mlHours}
+                            onChange={(e) => setMlHours(e.target.value)}
+                            className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                            Enviar por correo (opcional)
+                          </label>
+                          <input
+                            type="email"
+                            value={mlSendEmail}
+                            onChange={(e) => setMlSendEmail(e.target.value)}
+                            placeholder="cliente@correo.com"
+                            className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <button
+                            type="submit"
+                            disabled={mlSaving}
+                            className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-5 py-2.5 text-sm font-medium transition-colors cursor-pointer"
+                          >
+                            {mlSaving ? "Generando enlace..." : "Generar enlace temporal para cliente"}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {/* Enlace recién generado */}
+                    {latestMagicLink && (
+                      <div className="rounded-xl border border-[#C8D4C2] bg-[#EEF2EB] p-4 space-y-2.5">
+                        <p className="text-sm font-semibold text-[#2F4028]">
+                          Enlace listo para compartir con {latestMagicLink.client_name}
+                        </p>
+                        <p className="font-code text-xs break-all rounded-lg border border-[#C8D4C2] bg-white px-3 py-2 text-[#1C1E1C]">
+                          {latestMagicLink.local_url}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyPortalUrl(latestMagicLink.local_url)}
+                            className="min-h-[38px] rounded-lg bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+                          >
+                            {copiedPortalUrl ? "Enlace copiado ✓" : "Copiar enlace"}
+                          </button>
+                          <a
+                            href={latestMagicLink.local_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[38px] inline-flex items-center rounded-lg border border-[#3E5236] bg-white text-[#3E5236] hover:bg-[#F7F9F6] px-3.5 py-1.5 text-xs font-medium"
+                          >
+                            Abrir vista previa
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Historial de Magic Links */}
+                    <div className="pt-4 border-t border-[#E4E1D8] space-y-2.5">
+                      <p className="text-sm font-semibold text-[#3B403A]">
+                        Enlaces emitidos ({caseMagicLinks.length})
+                      </p>
+                      {magicLinksLoading ? (
+                        <p className="text-sm text-[#4A5049]">Cargando enlaces...</p>
+                      ) : caseMagicLinks.length === 0 ? (
+                        <p className="text-sm text-[#4A5049]">
+                          Todavía no se emitieron enlaces de portal para este expediente.
+                        </p>
+                      ) : (
+                        caseMagicLinks.map((ml) => (
+                          <div
+                            key={ml.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-[#1C1E1C] break-words">
+                                {ml.client_name || "Cliente"}
+                                {ml.client_dni && (
+                                  <span className="ml-2 font-code text-xs font-normal text-[#444A43]">
+                                    DNI {ml.client_dni}
+                                  </span>
+                                )}
+                              </p>
+                              <p className="text-xs text-[#444A43] mt-0.5">
+                                Vence: <span className="font-code">{formatDateTime(ml.expires_at)}</span> ·{" "}
+                                Accesos: <strong>{ml.access_count}</strong>
+                                {ml.last_accessed_at && ` · Último: ${formatDateTime(ml.last_accessed_at)}`}
+                              </p>
+                            </div>
+                            {ml.active ? (
+                              canUploadSelected ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRevokeMagicLink(ml.id)}
+                                  className="w-full sm:w-auto min-h-[38px] rounded-lg border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-3 py-1.5 text-xs font-medium shrink-0 cursor-pointer"
+                                >
+                                  Revocar
+                                </button>
+                              ) : (
+                                <span className="text-xs font-semibold text-[#3E5236]">Activo</span>
+                              )
+                            ) : (
+                              <span className="text-xs font-medium text-[#4A5049]">
+                                {ml.revoked_at ? "Revocado" : "Expirado"}
+                              </span>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Panel de permisos (exclusivo del Propietario) */}
                 {selectedCase && selectedCase.access_level === "owner" && (
@@ -2124,7 +3166,366 @@ export default function App() {
           </div>
         )}
 
-        {/* ==================== TAB: PLAZOS PROCESALES ==================== */}
+        {/* ==================== TAB: PLANTILLAS DE ESCRITOS (ITEM 18) ==================== */}
+        {activeTab === "templates" && (
+          <div className="space-y-6 sm:space-y-8">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+              <div>
+                <h2 className="font-editorial text-3xl sm:text-4xl font-medium text-[#1C1E1C]">
+                  Plantillas de escritos
+                </h2>
+                <p className="mt-1.5 text-[15px] text-[#444A43]">
+                  Modelos cifrados con AES-256-GCM y autocompletado determinista de variables sin servicios de IA externos.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleStartCreateTemplate}
+                className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-5 py-2.5 text-[15px] font-medium transition-colors cursor-pointer shrink-0"
+              >
+                + Nueva plantilla
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Listado de plantillas */}
+              <section className="lg:col-span-5 rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
+                <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-3">
+                  Biblioteca del estudio ({filteredTemplates.length})
+                </h3>
+
+                {templates.length > 0 && (
+                  <div className="relative mb-4">
+                    <SearchIcon className="h-4 w-4 text-[#6B716A] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={templateSearch}
+                      onChange={(e) => setTemplateSearch(e.target.value)}
+                      placeholder="Buscar por título o categoría..."
+                      className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] pl-10 pr-4 py-2.5 text-base sm:text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                    />
+                  </div>
+                )}
+
+                {templatesLoading ? (
+                  <p className="text-[15px] text-[#4A5049]">Cargando plantillas...</p>
+                ) : templates.length === 0 ? (
+                  <p className="text-[15px] text-[#4A5049]">
+                    Todavía no hay plantillas guardadas. Creá la primera para reutilizar escritos del estudio.
+                  </p>
+                ) : filteredTemplates.length === 0 ? (
+                  <p className="text-[15px] text-[#4A5049]">
+                    No hay plantillas que coincidan con "{templateSearch}".
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredTemplates.map((t) => {
+                      const isSel = selectedTemplate?.id === t.id && tplEditorMode === "view";
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => handleSelectTemplate(t)}
+                          className={`w-full text-left rounded-xl border p-4 transition-colors cursor-pointer ${
+                            isSel
+                              ? "border-[#3E5236] bg-[#EEF2EB]"
+                              : "border-[#E4E1D8] bg-[#FCFBF9] hover:bg-[#F3F1EA]"
+                          }`}
+                        >
+                          <span className="inline-block rounded-md border border-[#D8D4C8] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#4E544D] mb-1.5">
+                            {t.category || "General"}
+                          </span>
+                          <p className="text-base font-semibold text-[#1C1E1C] break-words">
+                            {t.title}
+                          </p>
+                          <p className="text-xs text-[#444A43] mt-1">
+                            Actualizada: {formatDateTime(t.updated_at)}
+                            {(t.created_by_name || t.created_by_email) &&
+                              ` · ${t.created_by_name || t.created_by_email}`}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Editor o Renderizador de plantilla */}
+              <section className="lg:col-span-7 space-y-6">
+                {tplEditorMode === "create" || tplEditorMode === "edit" ? (
+                  <form
+                    onSubmit={handleSaveTemplate}
+                    className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-4"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                        {tplEditorMode === "edit" ? "Editar plantilla cifrada" : "Nueva plantilla cifrada"}
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setTplEditorMode("view")}
+                        className="text-sm text-[#4A5049] hover:text-[#1C1E1C] cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div className="sm:col-span-2">
+                        <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                          Título de la plantilla
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          maxLength={160}
+                          value={tplTitle}
+                          onChange={(e) => setTplTitle(e.target.value)}
+                          placeholder="Ej. Carta documento reclamo laboral"
+                          className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                          Categoría
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={tplCategory}
+                          onChange={(e) => setTplCategory(e.target.value)}
+                          placeholder="Ej. Civil / Laboral"
+                          className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-xs font-medium text-[#3B403A] mb-1.5">
+                        Insertar variable autocompletable:
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {TEMPLATE_AUTO_VARS.map((v) => (
+                          <button
+                            key={v.key}
+                            type="button"
+                            title={v.desc}
+                            onClick={() => setTplContent((prev) => `${prev}{{${v.key}}}`)}
+                            className="rounded-lg border border-[#D8D4C8] bg-[#FCFBF9] hover:bg-[#EEF2EB] hover:border-[#C8D4C2] px-2.5 py-1 font-code text-xs text-[#3E5236] cursor-pointer"
+                          >
+                            {`{{${v.key}}}`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                        Cuerpo del escrito (usá {`{{variable}}`} para campos dinámicos)
+                      </label>
+                      <textarea
+                        required
+                        rows={12}
+                        value={tplContent}
+                        onChange={(e) => setTplContent(e.target.value)}
+                        className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-3 font-code text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap gap-3">
+                      <button
+                        type="submit"
+                        disabled={tplSaving}
+                        className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                      >
+                        {tplSaving ? "Cifrando y guardando..." : "Guardar plantilla"}
+                      </button>
+                    </div>
+                  </form>
+                ) : templateDetailLoading ? (
+                  <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6">
+                    <p className="text-[15px] text-[#4A5049]">Descifrando plantilla...</p>
+                  </div>
+                ) : !selectedTemplate ? (
+                  <div className="rounded-2xl border border-[#E4E1D8] bg-white p-6 space-y-3">
+                    <p className="text-[15px] text-[#4A5049]">
+                      Seleccioná una plantilla de la lista para completar sus variables y generar un escrito, o creá una nueva.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {/* Detalle + generador */}
+                    <div className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-5">
+                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-4 border-b border-[#E4E1D8]">
+                        <div className="min-w-0">
+                          <span className="inline-block rounded-md border border-[#C8D4C2] bg-[#EEF2EB] px-2.5 py-0.5 text-xs font-semibold text-[#3E5236]">
+                            {selectedTemplate.category || "General"}
+                          </span>
+                          <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mt-1.5 break-words">
+                            {selectedTemplate.title}
+                          </h3>
+                          <p className="text-xs text-[#444A43] mt-0.5">
+                            Última edición: {formatDateTime(selectedTemplate.updated_at)}
+                          </p>
+                        </div>
+
+                        {selectedTemplate.can_edit && (
+                          <div className="flex gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleStartEditTemplate}
+                              className="min-h-[40px] rounded-xl border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-3.5 py-1.5 text-sm font-medium cursor-pointer"
+                            >
+                              Editar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTemplate(selectedTemplate)}
+                              className="min-h-[40px] rounded-xl border border-[#7D222D]/40 text-[#7D222D] hover:bg-[#F9ECEE] px-3.5 py-1.5 text-sm font-medium cursor-pointer"
+                            >
+                              Eliminar
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <details className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5">
+                        <summary className="text-sm font-medium text-[#3B403A] cursor-pointer">
+                          Ver texto base de la plantilla ({selectedTemplate.variables?.length || 0} variables)
+                        </summary>
+                        <pre className="mt-3 whitespace-pre-wrap break-words font-code text-xs text-[#2F332E] max-h-60 overflow-y-auto">
+                          {selectedTemplate.content}
+                        </pre>
+                      </details>
+
+                      <form onSubmit={handleRenderTemplate} className="space-y-4">
+                        <div>
+                          <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                            Expediente para autocompletado (opcional)
+                          </label>
+                          <select
+                            value={renderCaseId}
+                            onChange={(e) => setRenderCaseId(e.target.value)}
+                            className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                          >
+                            <option value="">Sin vincular a expediente</option>
+                            {cases.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.title}
+                                {c.reference_code ? ` (${c.reference_code})` : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {selectedTemplate.variables?.length > 0 && (
+                          <div className="space-y-3">
+                            <p className="text-sm font-semibold text-[#3B403A]">
+                              Variables detectadas (dejá vacío para autocompletar desde el expediente o tu perfil)
+                            </p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {selectedTemplate.variables.map((v) => {
+                                const autoMeta = TEMPLATE_AUTO_VARS.find((a) => a.key === v);
+                                return (
+                                  <div key={v}>
+                                    <label className="block text-xs font-medium text-[#3B403A] mb-1 font-code">
+                                      {`{{${v}}}`}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={renderVars[v] || ""}
+                                      onChange={(e) =>
+                                        setRenderVars((prev) => ({ ...prev, [v]: e.target.value }))
+                                      }
+                                      placeholder={autoMeta ? `Auto: ${autoMeta.desc}` : `Valor para ${v}`}
+                                      className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5 space-y-3">
+                          <label className="flex items-center gap-2.5 text-sm text-[#1C1E1C] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={renderSaveToCase}
+                              onChange={(e) => setRenderSaveToCase(e.target.checked)}
+                              className="h-4 w-4 accent-[#3E5236]"
+                            />
+                            <span>Guardar copia cifrada en la bóveda del expediente seleccionado</span>
+                          </label>
+                          {renderSaveToCase && (
+                            <input
+                              type="text"
+                              value={renderFilename}
+                              onChange={(e) => setRenderFilename(e.target.value)}
+                              placeholder="Nombre de archivo (ej. escrito_demanda.txt)"
+                              className="w-full rounded-xl border border-[#D8D4C8] bg-white px-3.5 py-2 text-sm font-code text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+                            />
+                          )}
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={renderBusy}
+                          className="w-full sm:w-auto min-h-[44px] rounded-xl bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-60 text-[#F7F6F2] px-6 py-2.5 text-[15px] font-medium transition-colors cursor-pointer"
+                        >
+                          {renderBusy ? "Generando escrito..." : "Generar escrito"}
+                        </button>
+                      </form>
+                    </div>
+
+                    {/* Resultado renderizado */}
+                    {renderOutput && (
+                      <div className="rounded-2xl border border-[#C8D4C2] bg-white p-5 sm:p-6 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <h4 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
+                            Escrito generado
+                          </h4>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={handleCopyRenderedText}
+                              className="min-h-[38px] rounded-lg border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+                            >
+                              {copiedRenderText ? "Texto copiado ✓" : "Copiar texto"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleDownloadRenderedText}
+                              className="min-h-[38px] rounded-lg bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+                            >
+                              Descargar .txt
+                            </button>
+                          </div>
+                        </div>
+
+                        {renderOutput.unresolved_variables?.length > 0 && (
+                          <div className="rounded-xl border border-[#E8D6B3] bg-[#FBF6EB] px-4 py-3 text-xs text-[#855D1B]">
+                            Variables pendientes sin completar:{" "}
+                            <span className="font-code font-semibold">
+                              {renderOutput.unresolved_variables.map((u) => `{{${u}}}`).join(", ")}
+                            </span>
+                          </div>
+                        )}
+
+                        <pre className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4 whitespace-pre-wrap break-words font-code text-sm text-[#1C1E1C] max-h-[28rem] overflow-y-auto">
+                          {renderOutput.rendered_text}
+                        </pre>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* === FIN PASADA 3 (pegar Pasada 4 justo debajo de esta linea) === */}
+{/* ==================== TAB: PLAZOS PROCESALES ==================== */}
         {activeTab === "deadlines" && (
           <div className="space-y-6 sm:space-y-8">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -2361,6 +3762,7 @@ export default function App() {
                         </p>
                         <p className="text-sm text-[#444A43] mt-0.5 truncate">
                           {m.full_name ? `${m.email} · ` : ""}
+                          {m.dni ? `DNI ${m.dni} · ` : ""}
                           Alta: <span className="font-code">{formatDateTime(m.created_at)}</span>
                         </p>
                       </div>
@@ -2507,15 +3909,16 @@ export default function App() {
                   ) : (
                     <div className="space-y-3">
                       {invitations.map((inv) => {
+                        const isExpired = !inv.accepted_at && isIsoExpired(inv.expires_at);
                         const statusClass = inv.accepted_at
                           ? "bg-[#EEF2EB] text-[#3E5236] border-[#C8D4C2]"
-                          : inv.expired
+                          : isExpired
                           ? "bg-[#F9ECEE] text-[#7D222D] border-[#E3C1C6]"
                           : "bg-[#FBF6EB] text-[#855D1B] border-[#E8D6B3]";
 
                         const statusLabel = inv.accepted_at
                           ? "Activada"
-                          : inv.expired
+                          : isExpired
                           ? "Expirada"
                           : "Pendiente";
 
@@ -2549,7 +3952,7 @@ export default function App() {
           </div>
         )}
 
-        {/* ==================== TAB: MI CUENTA ==================== */}
+        {/* ==================== TAB: MI CUENTA (CON DNI PARA MARCA DE AGUA) ==================== */}
         {activeTab === "account" && (
           <div className="space-y-6 sm:space-y-8">
             <div>
@@ -2557,7 +3960,7 @@ export default function App() {
                 Mi cuenta
               </h2>
               <p className="mt-1.5 text-[15px] text-[#444A43]">
-                Información de tu perfil institucional, identidad opcional y gestión de credenciales.
+                Información de tu perfil institucional, identidad para sellos de trazabilidad y gestión de credenciales.
               </p>
             </div>
 
@@ -2565,7 +3968,7 @@ export default function App() {
               <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C] mb-4">
                 Perfil institucional
               </h3>
-              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-[15px]">
+              <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-[15px]">
                 <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
                   <dt className="text-xs uppercase tracking-wider text-[#4A5049]">Correo</dt>
                   <dd className="mt-1 font-medium text-[#1C1E1C] break-words">
@@ -2585,6 +3988,12 @@ export default function App() {
                   </dd>
                 </div>
                 <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
+                  <dt className="text-xs uppercase tracking-wider text-[#4A5049]">DNI registrado</dt>
+                  <dd className="mt-1 font-code text-sm font-medium text-[#1C1E1C]">
+                    {accountInfo?.dni || "Sin cargar"}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4">
                   <dt className="text-xs uppercase tracking-wider text-[#4A5049]">Cuenta creada</dt>
                   <dd className="mt-1 font-code text-sm text-[#1C1E1C]">
                     {formatDateTime(accountInfo?.created_at)}
@@ -2594,17 +4003,18 @@ export default function App() {
             </section>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Identidad opcional (Nombre + Foto) */}
+              {/* Identidad opcional (Nombre + DNI + Foto) */}
               <form
                 onSubmit={handleSaveProfile}
                 className="rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6 space-y-5"
               >
                 <div>
                   <h3 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
-                    Nombre y foto de perfil (opcional)
+                    Nombre, DNI y foto de perfil
                   </h3>
                   <p className="text-sm text-[#444A43] mt-1">
-                    Si no cargás foto, se muestran tus iniciales automáticamente.
+                    Tu DNI se estampa en la marca de agua de los PDFs descargados y autocompleta{" "}
+                    <span className="font-code">{`{{abogado_dni}}`}</span> en plantillas.
                   </p>
                 </div>
 
@@ -2649,6 +4059,24 @@ export default function App() {
                     placeholder="Ej. Dr. Martín Gómez"
                     className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-[#3B403A] mb-1.5">
+                    DNI (solo números, 7 u 8 dígitos)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={profileDni}
+                    onChange={(e) => setProfileDni(sanitizeDniInput(e.target.value))}
+                    placeholder="Ej. 38123456"
+                    className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-4 py-2.5 text-base font-code text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                  />
+                  <p className="mt-1 text-xs text-[#4A5049]">
+                    Opcional: dejalo vacío para quitarlo de tu perfil.
+                  </p>
                 </div>
 
                 <button
@@ -3032,8 +4460,7 @@ export default function App() {
                   <div className="md:hidden space-y-3">
                     {auditLogs.map((log) => {
                       const meta = getAuditActionMeta(log.action);
-                      const actorDisplay =
-                        log.actor_name || log.actor_email || "Sistema (Worker)";
+                      const actorDisplay = getAuditActorDisplay(log);
                       const hashStr = log.entry_hash || "";
 
                       return (
@@ -3115,8 +4542,7 @@ export default function App() {
                       <tbody className="divide-y divide-[#EFECE4]">
                         {auditLogs.map((log) => {
                           const meta = getAuditActionMeta(log.action);
-                          const actorDisplay =
-                            log.actor_name || log.actor_email || "Sistema (Worker)";
+                          const actorDisplay = getAuditActorDisplay(log);
                           const hashStr = log.entry_hash || "";
 
                           return (
