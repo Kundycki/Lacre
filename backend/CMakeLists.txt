@@ -32,3 +32,4 @@ target_link_libraries(boveda_server PRIVATE
     CURL::libcurl
     pthread
 )
+

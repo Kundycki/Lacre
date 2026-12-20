@@ -27,6 +27,7 @@ services:
     environment:
       DATABASE_URL: "host=postgres port=5432 dbname=${POSTGRES_DB:-boveda_db} user=${APP_DB_USER:-boveda_app} password=${APP_DB_PASSWORD:-boveda_app_dev_password}"
       VAULT_DIR: /app/vault_storage
+      PDF_WATERMARK_SCRIPT: /app/scripts/watermark_pdf.py
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       SMTP_PORT: ${SMTP_PORT:-1025}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}

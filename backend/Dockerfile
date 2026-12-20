@@ -26,11 +26,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3t64 \
     libcurl4t64 \
     ca-certificates \
+    python3 \
+    python3-fitz \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -r -u 10001 -m lacre
 WORKDIR /app
 COPY --from=builder /src/build/boveda_server /app/boveda_server
+COPY scripts/watermark_pdf.py /app/scripts/watermark_pdf.py
+RUN chmod +x /app/scripts/watermark_pdf.py
 
 RUN mkdir -p /app/vault_storage && chown -R lacre:lacre /app
 USER lacre
