@@ -27,14 +27,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcurl4t64 \
     ca-certificates \
     python3 \
+    python3-pip \
     python3-fitz \
+    && pip3 install --no-cache-dir --break-system-packages docxtpl \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -r -u 10001 -m lacre
 WORKDIR /app
 COPY --from=builder /src/build/boveda_server /app/boveda_server
 COPY scripts/watermark_pdf.py /app/scripts/watermark_pdf.py
-RUN chmod +x /app/scripts/watermark_pdf.py
+COPY scripts/docx_template.py /app/scripts/docx_template.py
+RUN chmod +x /app/scripts/watermark_pdf.py /app/scripts/docx_template.py
 
 RUN mkdir -p /app/vault_storage && chown -R lacre:lacre /app
 USER lacre

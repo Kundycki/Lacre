@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -547,6 +548,174 @@ static std::optional<std::vector<unsigned char>> apply_pdf_watermark(
         std::cerr << "[WATERMARK][WARN] Excepcion estampando PDF " << doc_id
                   << ": " << ex.what() << "\n";
         return std::nullopt;
+    }
+}
+
+struct DocxHelperResult {
+    bool ok = false;
+    std::vector<std::string> variables;
+    std::vector<std::string> unresolved;
+    std::string rendered_bytes;
+    std::string error;
+};
+
+static DocxHelperResult run_docx_template_helper(
+    const std::string& mode, // "inspect" o "render"
+    const std::string& input_docx_bytes,
+    const std::unordered_map<std::string, std::string>& vars = {}
+) {
+    DocxHelperResult res;
+    const std::string script_path = "/app/scripts/docx_template.py";
+    if (!fs::exists(script_path)) {
+        res.error = "Helper docx_template.py no disponible en el servidor";
+        return res;
+    }
+
+    try {
+        ScopedTempFile in_file;
+        ScopedTempFile out_file;
+        ScopedTempFile vars_file;
+        ScopedTempFile stdout_file;
+        ScopedTempFile stderr_file;
+
+        {
+            std::ofstream out(in_file.path(), std::ios::binary | std::ios::trunc);
+            if (!out) {
+                res.error = "No se pudo preparar archivo temporal de entrada";
+                return res;
+            }
+            out.write(input_docx_bytes.data(), static_cast<std::streamsize>(input_docx_bytes.size()));
+            if (!out) {
+                res.error = "Error escribiendo plantilla .docx temporal";
+                return res;
+            }
+        }
+
+        if (mode == "render") {
+            std::string vars_str = "{}";
+            if (!vars.empty()) {
+                crow::json::wvalue vars_obj;
+                for (const auto& kv : vars) {
+                    vars_obj[kv.first] = kv.second;
+                }
+                vars_str = vars_obj.dump();
+            }
+            std::ofstream vf(vars_file.path(), std::ios::binary | std::ios::trunc);
+            vf.write(vars_str.data(), static_cast<std::streamsize>(vars_str.size()));
+            if (!vf) {
+                res.error = "No se pudo escribir contexto JSON de variables";
+                return res;
+            }
+        }
+
+        std::string arg_py = "python3";
+        std::string arg_script = script_path;
+        std::string arg_mode = mode;
+        std::string arg_in = in_file.path().string();
+        std::string arg_out = out_file.path().string();
+        std::string arg_vars = vars_file.path().string();
+
+        std::vector<char*> argv;
+        argv.push_back(arg_py.data());
+        argv.push_back(arg_script.data());
+        argv.push_back(arg_mode.data());
+        argv.push_back(arg_in.data());
+        if (mode == "render") {
+            argv.push_back(arg_out.data());
+            argv.push_back(arg_vars.data());
+        }
+        argv.push_back(nullptr);
+
+        posix_spawn_file_actions_t actions;
+        ::posix_spawn_file_actions_init(&actions);
+        ::posix_spawn_file_actions_addopen(
+            &actions, STDOUT_FILENO, stdout_file.path().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600
+        );
+        ::posix_spawn_file_actions_addopen(
+            &actions, STDERR_FILENO, stderr_file.path().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600
+        );
+
+        pid_t pid = 0;
+        const int spawn_rc = ::posix_spawnp(&pid, arg_py.c_str(), &actions, nullptr, argv.data(), environ);
+        ::posix_spawn_file_actions_destroy(&actions);
+        if (spawn_rc != 0) {
+            res.error = "No se pudo ejecutar el procesador de plantillas Word";
+            return res;
+        }
+
+        int status = 0;
+        bool finished = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (true) {
+            const pid_t wp = ::waitpid(pid, &status, WNOHANG);
+            if (wp == pid) {
+                finished = true;
+                break;
+            }
+            if (wp < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                ::kill(pid, SIGKILL);
+                ::waitpid(pid, &status, 0);
+                res.error = "Tiempo agotado al procesar la plantilla Word";
+                return res;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+
+        auto read_all = [](const fs::path& p) -> std::string {
+            std::ifstream f(p, std::ios::binary);
+            if (!f) return "";
+            std::ostringstream oss;
+            oss << f.rdbuf();
+            return oss.str();
+        };
+
+        const std::string out_json_str = read_all(stdout_file.path());
+        const std::string err_json_str = read_all(stderr_file.path());
+
+        if (!finished || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            auto err_parsed = crow::json::load(err_json_str);
+            if (err_parsed && err_parsed.has("error") && err_parsed["error"].t() == crow::json::type::String) {
+                res.error = std::string(err_parsed["error"].s());
+            } else {
+                res.error = "El archivo .docx no pudo procesarse correctamente";
+            }
+            return res;
+        }
+
+        auto parsed = crow::json::load(out_json_str);
+        if (!parsed || !parsed.has("ok") || !parsed["ok"].b()) {
+            res.error = "Respuesta invalida del procesador de plantillas Word";
+            return res;
+        }
+
+        if (parsed.has("variables") && parsed["variables"].t() == crow::json::type::List) {
+            for (const auto& v : parsed["variables"]) {
+                if (v.t() == crow::json::type::String) res.variables.push_back(std::string(v.s()));
+            }
+        }
+        if (parsed.has("unresolved_variables") && parsed["unresolved_variables"].t() == crow::json::type::List) {
+            for (const auto& u : parsed["unresolved_variables"]) {
+                if (u.t() == crow::json::type::String) res.unresolved.push_back(std::string(u.s()));
+            }
+        }
+
+        if (mode == "render") {
+            res.rendered_bytes = read_all(out_file.path());
+            if (res.rendered_bytes.empty()) {
+                res.error = "No se genero el archivo .docx de salida";
+                return res;
+            }
+        }
+
+        res.ok = true;
+        return res;
+    } catch (const std::exception& ex) {
+        res.error = std::string("Error interno procesando .docx: ") + ex.what();
+        return res;
     }
 }
 
@@ -3164,9 +3333,7 @@ int main() {
             }
         }
     );
-
-    // === FIN PASADA 2 (pegar Pasada 3 justo debajo de esta linea) ===
-// =========================================================================
+    // =========================================================================
     // PLANTILLAS DE ESCRITOS CIFRADAS CON VARIABLES (ITEM 18)
     // =========================================================================
 
@@ -3183,31 +3350,34 @@ int main() {
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto rows = tx.exec(
-                    "SELECT t.id::text, t.title, COALESCE(t.category, 'General'), "
-                    "       COALESCE(t.created_by::text, ''), COALESCE(u.email, ''), COALESCE(u.full_name, ''), "
-                    "       t.created_at::text, t.updated_at::text "
-                    "FROM document_templates t "
-                    "LEFT JOIN users u ON u.id = t.created_by "
-                    "ORDER BY t.updated_at DESC"
-                );
-                tx.commit();
+                "SELECT t.id::text, t.title, COALESCE(t.category, 'General'), "
+                "       COALESCE(t.created_by::text, ''), COALESCE(u.email, ''), COALESCE(u.full_name, ''), "
+                "       t.created_at::text, t.updated_at::text, "
+                "       COALESCE(t.format, 'text'), COALESCE(t.original_filename, '') "
+                "FROM document_templates t "
+                "LEFT JOIN users u ON u.id = t.created_by "
+                "ORDER BY t.updated_at DESC"
+            );
+            tx.commit();
 
-                std::vector<crow::json::wvalue> items;
-                items.reserve(rows.size());
-                for (const auto& r : rows) {
-                    const std::string created_by = r[3].as<std::string>();
-                    crow::json::wvalue item;
-                    item["id"] = r[0].as<std::string>();
-                    item["title"] = r[1].as<std::string>();
-                    item["category"] = r[2].as<std::string>();
-                    item["created_by"] = created_by;
-                    item["created_by_email"] = r[4].as<std::string>();
-                    item["created_by_name"] = r[5].as<std::string>();
-                    item["created_at"] = r[6].as<std::string>();
-                    item["updated_at"] = r[7].as<std::string>();
-                    item["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
-                    items.push_back(std::move(item));
-                }
+            std::vector<crow::json::wvalue> items;
+            items.reserve(rows.size());
+            for (const auto& r : rows) {
+                const std::string created_by = r[3].as<std::string>();
+                crow::json::wvalue item;
+                item["id"] = r[0].as<std::string>();
+                item["title"] = r[1].as<std::string>();
+                item["category"] = r[2].as<std::string>();
+                item["created_by"] = created_by;
+                item["created_by_email"] = r[4].as<std::string>();
+                item["created_by_name"] = r[5].as<std::string>();
+                item["created_at"] = r[6].as<std::string>();
+                item["updated_at"] = r[7].as<std::string>();
+                item["format"] = r[8].as<std::string>();
+                item["original_filename"] = r[9].as<std::string>();
+                item["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
+                items.push_back(std::move(item));
+            }
 
                 crow::json::wvalue res;
                 res["count"] = static_cast<long long>(items.size());
@@ -3292,6 +3462,90 @@ int main() {
         }
     );
 
+    CROW_ROUTE(app, "/templates/docx").methods(crow::HTTPMethod::POST)(
+        [conn_str, master_key, jwt_secret, is_prod](const crow::request& req) {
+            const auto claims = require_auth(req, jwt_secret);
+            if (!claims) {
+                return json_error(401, "Token Bearer ausente, invalido o expirado");
+            }
+
+            const char* raw_title = req.url_params.get("title");
+            const char* raw_cat = req.url_params.get("category");
+            const std::string title = trim_copy(raw_title ? raw_title : "");
+            const std::string cat_clean = trim_copy(raw_cat ? raw_cat : "");
+            const std::string category = cat_clean.empty() ? "General" : cat_clean;
+            const std::string raw_fname = req.get_header_value("X-Filename");
+            const std::string orig_fname = sanitize_stored_filename(
+                raw_fname.empty() ? (title + ".docx") : raw_fname
+            );
+
+            if (title.empty() || title.size() > 160) {
+                return json_error(400, "El titulo debe tener entre 1 y 160 caracteres");
+            }
+            if (category.size() > 60) {
+                return json_error(400, "La categoria no puede superar 60 caracteres");
+            }
+            if (req.body.empty() || req.body.size() > 15 * 1024 * 1024) {
+                return json_error(400, "El archivo .docx debe tener entre 1 byte y 15 MB");
+            }
+
+            const auto inspected = run_docx_template_helper("inspect", req.body);
+            if (!inspected.ok) {
+                return json_error(400, inspected.error);
+            }
+
+            crow::json::wvalue::list vars_list;
+            for (const auto& v : inspected.variables) vars_list.push_back(v);
+            crow::json::wvalue vars_wval(vars_list);
+            const std::string vars_json_str = inspected.variables.empty() ? "[]" : vars_wval.dump();
+
+            try {
+                const std::string sha256_plain = boveda::crypto::sha256_hex(req.body);
+                const std::string aad = claims->tenant_id + "|template";
+                const auto sealed = boveda::crypto::envelope_encrypt(master_key, req.body, aad);
+                const std::string ct_hex = bytes_to_hex(sealed.ciphertext);
+
+                pqxx::connection conn(conn_str);
+                pqxx::work tx(conn);
+                tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
+
+                auto inserted = tx.exec_params1(
+                    "INSERT INTO document_templates ("
+                    "  tenant_id, created_by, title, category, sha256_plaintext, "
+                    "  wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag, ciphertext_hex, "
+                    "  format, original_filename, mime_type, detected_variables"
+                    ") VALUES ("
+                    "  $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, "
+                    "  'docx', $12, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', $13::jsonb"
+                    ") RETURNING id::text, created_at::text",
+                    claims->tenant_id, claims->user_id, title, category, sha256_plain,
+                    sealed.wrapped_dek_hex, sealed.dek_nonce_hex, sealed.dek_tag_hex,
+                    sealed.doc_nonce_hex, sealed.doc_tag_hex, ct_hex,
+                    orig_fname, vars_json_str
+                );
+
+                const std::string tpl_id = inserted[0].as<std::string>();
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "template.created", "template", tpl_id);
+                tx.commit();
+
+                crow::json::wvalue::list out_vars;
+                for (const auto& v : inspected.variables) out_vars.push_back(v);
+
+                crow::json::wvalue res;
+                res["id"] = tpl_id;
+                res["title"] = title;
+                res["category"] = category;
+                res["format"] = "docx";
+                res["original_filename"] = orig_fname;
+                res["variables"] = std::move(out_vars);
+                res["created_at"] = inserted[1].as<std::string>();
+                return crow::response(201, res);
+            } catch (const std::exception& ex) {
+                return handle_exception(400, "POST /templates/docx", ex, is_prod, "No se pudo guardar la plantilla Word");
+            }
+        }
+    );
+
     CROW_ROUTE(app, "/templates/<string>").methods(crow::HTTPMethod::GET)(
         [conn_str, master_key, jwt_secret, is_prod](const crow::request& req, const std::string& tpl_id) {
             const auto claims = require_auth(req, jwt_secret);
@@ -3308,19 +3562,38 @@ int main() {
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto rows = tx.exec_params(
-                    "SELECT title, COALESCE(category, 'General'), sha256_plaintext, "
-                    "       wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag, ciphertext_hex, "
-                    "       created_at::text, updated_at::text, COALESCE(created_by::text, '') "
-                    "FROM document_templates WHERE id = $1::uuid",
-                    tpl_id
-                );
-                tx.commit();
+                "SELECT title, COALESCE(category, 'General'), sha256_plaintext, "
+                "       wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag, ciphertext_hex, "
+                "       created_at::text, updated_at::text, COALESCE(created_by::text, ''), "
+                "       COALESCE(format, 'text'), COALESCE(original_filename, ''), "
+                "       COALESCE(detected_variables::text, '[]') "
+                "FROM document_templates WHERE id = $1::uuid",
+                tpl_id
+            );
+            tx.commit();
 
-                if (rows.empty()) {
-                    return json_error(404, "Plantilla no encontrada");
+            if (rows.empty()) {
+                return json_error(404, "Plantilla no encontrada");
+            }
+
+            const auto& r = rows[0];
+            const std::string tpl_format = r[12].as<std::string>();
+            const std::string orig_filename = r[13].as<std::string>();
+            const std::string detected_vars_str = r[14].as<std::string>();
+
+            std::string content;
+            crow::json::wvalue::list vars_json;
+
+            if (tpl_format == "docx") {
+                auto parsed_vars = crow::json::load(detected_vars_str);
+                if (parsed_vars && parsed_vars.t() == crow::json::type::List) {
+                    for (const auto& v : parsed_vars) {
+                        if (v.t() == crow::json::type::String) {
+                            vars_json.push_back(std::string(v.s()));
+                        }
+                    }
                 }
-
-                const auto& r = rows[0];
+            } else {
                 const auto ct = hex_to_bytes(r[8].as<std::string>());
                 const std::string aad = claims->tenant_id + "|template";
                 const auto plain_bytes = boveda::crypto::envelope_decrypt(
@@ -3329,27 +3602,28 @@ int main() {
                     r[3].as<std::string>(), r[4].as<std::string>(), r[5].as<std::string>(),
                     aad
                 );
-                const std::string content(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
+                content.assign(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
                 if (boveda::crypto::sha256_hex(content) != r[2].as<std::string>()) {
                     return json_error(500, "Fallo de integridad SHA-256 al descifrar plantilla");
                 }
-
-                crow::json::wvalue::list vars_json;
                 for (const auto& v : extract_template_variables(content)) {
                     vars_json.push_back(v);
                 }
+            }
 
-                const std::string created_by = r[11].as<std::string>();
-                crow::json::wvalue res;
-                res["id"] = tpl_id;
-                res["title"] = r[0].as<std::string>();
-                res["category"] = r[1].as<std::string>();
-                res["content"] = content;
-                res["variables"] = std::move(vars_json);
-                res["created_at"] = r[9].as<std::string>();
-                res["updated_at"] = r[10].as<std::string>();
-                res["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
-                return crow::response(200, res);
+            const std::string created_by = r[11].as<std::string>();
+            crow::json::wvalue res;
+            res["id"] = tpl_id;
+            res["title"] = r[0].as<std::string>();
+            res["category"] = r[1].as<std::string>();
+            res["format"] = tpl_format;
+            res["original_filename"] = orig_filename;
+            res["content"] = content;
+            res["variables"] = std::move(vars_json);
+            res["created_at"] = r[9].as<std::string>();
+            res["updated_at"] = r[10].as<std::string>();
+            res["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
+            return crow::response(200, res);
             } catch (const std::exception& ex) {
                 return handle_exception(400, "GET /templates/<id>", ex, is_prod, "No se pudo leer la plantilla");
             }
@@ -3388,11 +3662,15 @@ int main() {
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto check = tx.exec_params(
-                    "SELECT COALESCE(created_by::text, '') FROM document_templates WHERE id = $1::uuid",
+                    "SELECT COALESCE(created_by::text, ''), COALESCE(format, 'text') "
+                    "FROM document_templates WHERE id = $1::uuid",
                     tpl_id
                 );
                 if (check.empty()) {
                     return json_error(404, "Plantilla no encontrada");
+                }
+                if (check[0][1].as<std::string>() == "docx") {
+                    return json_error(400, "Las plantillas Word (.docx) no se editan como texto; subi una nueva version");
                 }
                 if (claims->role != "admin" && check[0][0].as<std::string>() != claims->user_id) {
                     return json_error(403, "Solo el autor o un administrador puede editar esta plantilla");
@@ -3503,29 +3781,30 @@ int main() {
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto tpl_rows = tx.exec_params(
-                    "SELECT title, sha256_plaintext, wrapped_dek, dek_nonce, dek_tag, "
-                    "       doc_nonce, doc_tag, ciphertext_hex "
-                    "FROM document_templates WHERE id = $1::uuid",
-                    tpl_id
-                );
-                if (tpl_rows.empty()) {
-                    return json_error(404, "Plantilla no encontrada");
-                }
+                "SELECT title, sha256_plaintext, wrapped_dek, dek_nonce, dek_tag, "
+                "       doc_nonce, doc_tag, ciphertext_hex, COALESCE(format, 'text') "
+                "FROM document_templates WHERE id = $1::uuid",
+                tpl_id
+            );
+            if (tpl_rows.empty()) {
+                return json_error(404, "Plantilla no encontrada");
+            }
 
-                const auto& r = tpl_rows[0];
-                const std::string tpl_title = r[0].as<std::string>();
-                const auto ct = hex_to_bytes(r[7].as<std::string>());
-                const std::string aad = claims->tenant_id + "|template";
-                const auto plain_bytes = boveda::crypto::envelope_decrypt(
-                    master_key, ct,
-                    r[5].as<std::string>(), r[6].as<std::string>(),
-                    r[2].as<std::string>(), r[3].as<std::string>(), r[4].as<std::string>(),
-                    aad
-                );
-                const std::string content(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
-                if (boveda::crypto::sha256_hex(content) != r[1].as<std::string>()) {
-                    return json_error(500, "Fallo de integridad SHA-256 al descifrar plantilla");
-                }
+            const auto& r = tpl_rows[0];
+            const std::string tpl_title = r[0].as<std::string>();
+            const std::string tpl_format = r[8].as<std::string>();
+            const auto ct = hex_to_bytes(r[7].as<std::string>());
+            const std::string aad = claims->tenant_id + "|template";
+            const auto plain_bytes = boveda::crypto::envelope_decrypt(
+                master_key, ct,
+                r[5].as<std::string>(), r[6].as<std::string>(),
+                r[2].as<std::string>(), r[3].as<std::string>(), r[4].as<std::string>(),
+                aad
+            );
+            const std::string content(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
+            if (boveda::crypto::sha256_hex(content) != r[1].as<std::string>()) {
+                return json_error(500, "Fallo de integridad SHA-256 al descifrar plantilla");
+            }
 
                 std::unordered_map<std::string, std::string> vars;
                 vars["fecha"] = local_date_dmy();
@@ -3593,63 +3872,107 @@ int main() {
                     }
                 }
 
-                std::vector<std::string> unresolved;
-                const std::string rendered = render_template_text(content, vars, unresolved);
-                if (rendered.size() > max_upload_bytes) {
-                    return json_error(413, "El escrito generado supera el limite maximo permitido");
+            std::vector<std::string> unresolved;
+            std::string rendered;
+            const bool is_docx = (tpl_format == "docx");
+
+            if (is_docx) {
+                const auto docx_res = run_docx_template_helper("render", content, vars);
+                if (!docx_res.ok) {
+                    return json_error(400, docx_res.error);
                 }
+                rendered = docx_res.rendered_bytes;
+                unresolved = docx_res.unresolved;
+            } else {
+                rendered = render_template_text(content, vars, unresolved);
+            }
 
-                std::string saved_doc_id;
-                fs::path final_blob_path;
-                if (save_to_case) {
-                    if (!can_write_case(case_access)) {
-                        return json_error(403, "No tenes permiso de escritura para guardar escritos en este expediente");
-                    }
-                    const std::string raw_fname = json_opt_string(body, "filename").value_or(tpl_title + ".txt");
-                    const std::string filename = sanitize_stored_filename(raw_fname);
-                    const std::string doc_sha256 = boveda::crypto::sha256_hex(rendered);
-                    const std::string doc_aad = claims->tenant_id + "|" + case_id;
-                    const auto doc_sealed = boveda::crypto::envelope_encrypt(master_key, rendered, doc_aad);
+            if (rendered.size() > max_upload_bytes) {
+                return json_error(413, "El escrito generado supera el limite maximo permitido");
+            }
 
-                    auto ins = tx.exec_params1(
-                        "INSERT INTO documents ("
-                        "  tenant_id, case_id, uploaded_by, filename, mime_type, size_bytes, sha256_plaintext, "
-                        "  wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag"
-                        ") VALUES ("
-                        "  $1::uuid, $2::uuid, $3::uuid, $4, 'text/plain; charset=utf-8', $5, $6, $7, $8, $9, $10, $11"
-                        ") RETURNING id::text",
-                        claims->tenant_id, case_id, claims->user_id, filename,
-                        static_cast<long long>(rendered.size()), doc_sha256,
-                        doc_sealed.wrapped_dek_hex, doc_sealed.dek_nonce_hex, doc_sealed.dek_tag_hex,
-                        doc_sealed.doc_nonce_hex, doc_sealed.doc_tag_hex
-                    );
-                    saved_doc_id = ins[0].as<std::string>();
-                    const fs::path tenant_dir = vault_dir / claims->tenant_id;
-                    final_blob_path = tenant_dir / (saved_doc_id + ".enc");
-                    tmp_path = write_temp_blob(tenant_dir, saved_doc_id, doc_sealed.ciphertext.data(), doc_sealed.ciphertext.size());
-                    append_audit_event(tx, claims->tenant_id, claims->user_id, "document.uploaded", "document", saved_doc_id);
+            const std::string default_ext = is_docx ? ".docx" : ".txt";
+            const std::string raw_fname = json_opt_string(body, "filename").value_or(tpl_title + default_ext);
+            std::string filename = sanitize_stored_filename(raw_fname);
+            if (is_docx && (filename.size() < 5 || to_lower_copy(filename.substr(filename.size() - 5)) != ".docx")) {
+                filename += ".docx";
+            }
+
+            std::string saved_doc_id;
+            fs::path final_blob_path;
+            if (save_to_case) {
+                if (!can_write_case(case_access)) {
+                    return json_error(403, "No tenes permiso de escritura para guardar escritos en este expediente");
                 }
+                const std::string doc_sha256 = boveda::crypto::sha256_hex(rendered);
+                const std::string doc_aad = claims->tenant_id + "|" + case_id;
+                const auto doc_sealed = boveda::crypto::envelope_encrypt(master_key, rendered, doc_aad);
+                const std::string doc_mime = is_docx
+                    ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    : "text/plain; charset=utf-8";
 
-                append_audit_event(tx, claims->tenant_id, claims->user_id, "template.rendered", "template", tpl_id);
-                tx.commit();
+                auto ins = tx.exec_params1(
+                    "INSERT INTO documents ("
+                    "  tenant_id, case_id, uploaded_by, filename, mime_type, size_bytes, sha256_plaintext, "
+                    "  wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag"
+                    ") VALUES ("
+                    "  $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12"
+                    ") RETURNING id::text",
+                    claims->tenant_id, case_id, claims->user_id, filename, doc_mime,
+                    static_cast<long long>(rendered.size()), doc_sha256,
+                    doc_sealed.wrapped_dek_hex, doc_sealed.dek_nonce_hex, doc_sealed.dek_tag_hex,
+                    doc_sealed.doc_nonce_hex, doc_sealed.doc_tag_hex
+                );
+                saved_doc_id = ins[0].as<std::string>();
+                const fs::path tenant_dir = vault_dir / claims->tenant_id;
+                final_blob_path = tenant_dir / (saved_doc_id + ".enc");
+                tmp_path = write_temp_blob(tenant_dir, saved_doc_id, doc_sealed.ciphertext.data(), doc_sealed.ciphertext.size());
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "document.uploaded", "document", saved_doc_id);
+            }
 
-                if (!tmp_path.empty()) {
-                    fs::rename(tmp_path, final_blob_path);
-                    tmp_path.clear();
-                }
+            append_audit_event(tx, claims->tenant_id, claims->user_id, "template.rendered", "template", tpl_id);
+            tx.commit();
 
-                crow::json::wvalue::list unres_json;
-                for (const auto& u : unresolved) unres_json.push_back(u);
+            if (!tmp_path.empty()) {
+                fs::rename(tmp_path, final_blob_path);
+                tmp_path.clear();
+            }
 
-                crow::json::wvalue res;
-                res["template_id"] = tpl_id;
-                res["title"] = tpl_title;
-                res["rendered_text"] = rendered;
-                res["unresolved_variables"] = std::move(unres_json);
+            if (is_docx) {
+                crow::response resp(200);
+                resp.body = std::move(rendered);
+                resp.set_header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+                resp.set_header("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+                resp.set_header("X-Template-Format", "docx");
                 if (!saved_doc_id.empty()) {
-                    res["saved_document_id"] = saved_doc_id;
+                    resp.set_header("X-Saved-Document-Id", saved_doc_id);
                 }
-                return crow::response(200, res);
+                if (!unresolved.empty()) {
+                    std::string joined;
+                    for (size_t i = 0; i < unresolved.size(); ++i) {
+                        if (i > 0) joined += ",";
+                        joined += unresolved[i];
+                    }
+                    resp.set_header("X-Unresolved-Variables", joined);
+                }
+                resp.set_header("Access-Control-Expose-Headers", "Content-Disposition, X-Template-Format, X-Saved-Document-Id, X-Unresolved-Variables");
+                resp.set_header("Cache-Control", "no-store");
+                return resp;
+            }
+
+            crow::json::wvalue::list unres_json;
+            for (const auto& u : unresolved) unres_json.push_back(u);
+
+            crow::json::wvalue res;
+            res["template_id"] = tpl_id;
+            res["title"] = tpl_title;
+            res["format"] = "text";
+            res["rendered_text"] = rendered;
+            res["unresolved_variables"] = std::move(unres_json);
+            if (!saved_doc_id.empty()) {
+                res["saved_document_id"] = saved_doc_id;
+            }
+            return crow::response(200, res);
             } catch (const std::exception& ex) {
                 if (!tmp_path.empty()) {
                     std::error_code ec;

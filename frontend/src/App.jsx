@@ -6,15 +6,46 @@ const AUDIT_PAGE_SIZE = 20;
 const EMPTY_AUDIT_FILTERS = { action: "", actor_id: "", from: "", to: "" };
 
 const TEMPLATE_AUTO_VARS = [
-  { key: "caratula", desc: "Carátula del expediente seleccionado" },
-  { key: "referencia", desc: "Código de referencia del expediente" },
-  { key: "cliente", desc: "Nombre del último cliente con enlace activo" },
-  { key: "dni", desc: "DNI del cliente" },
-  { key: "fecha", desc: "Fecha local actual (DD/MM/AAAA)" },
-  { key: "abogado", desc: "Nombre o correo del profesional" },
-  { key: "abogado_dni", desc: "DNI cargado en Mi cuenta" },
-  { key: "estudio", desc: "Nombre del estudio jurídico" },
+  { key: "caratula", label: "Carátula del expediente", kind: "text", desc: "Carátula del expediente seleccionado" },
+  { key: "referencia", label: "Código de referencia", kind: "text", desc: "Código de referencia del expediente" },
+  { key: "cliente", label: "Nombre del cliente", kind: "text", desc: "Nombre del último cliente con enlace activo" },
+  { key: "dni", label: "DNI del cliente", kind: "dni", desc: "DNI del cliente (7–8 dígitos)" },
+  { key: "fecha", label: "Fecha del escrito", kind: "date", desc: "Fecha actual (DD/MM/AAAA)" },
+  { key: "abogado", label: "Abogado firmante", kind: "text", desc: "Nombre o correo del profesional" },
+  { key: "abogado_dni", label: "DNI del abogado", kind: "dni", desc: "DNI cargado en Mi cuenta" },
+  { key: "abogado_email", label: "Correo del abogado", kind: "email", desc: "Correo institucional del profesional" },
+  { key: "estudio", label: "Nombre del estudio", kind: "text", desc: "Nombre del estudio jurídico" },
 ];
+
+function sanitizeCuitInput(raw) {
+  return String(raw || "").replace(/\D/g, "").slice(0, 11);
+}
+
+function formatIsoDateToDmy(isoDate) {
+  const m = String(isoDate || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : isoDate;
+}
+
+function extractDownloadFilename(contentDisposition, fallback) {
+  const match = String(contentDisposition || "").match(/filename="?([^";]+)"?/i);
+  return match && match[1] ? match[1] : fallback;
+}
+
+function getTemplateVarMeta(rawKey) {
+  const key = String(rawKey || "").toLowerCase().trim();
+  const known = TEMPLATE_AUTO_VARS.find((v) => v.key === key);
+  if (known) return known;
+
+  const humanLabel = key
+    .replace(/[_-]+/g, " ")
+    .replace(/^\w/, (c) => c.toUpperCase());
+
+  if (key.includes("dni")) return { key, label: humanLabel, kind: "dni", desc: "" };
+  if (key.includes("cuit") || key.includes("cuil")) return { key, label: humanLabel, kind: "cuit", desc: "" };
+  if (key.includes("fecha")) return { key, label: humanLabel, kind: "date", desc: "" };
+  if (key.includes("email") || key.includes("correo")) return { key, label: humanLabel, kind: "email", desc: "" };
+  return { key, label: humanLabel, kind: "text", desc: "" };
+}
 
 function formatDateTime(iso) {
   if (!iso) return "—";
@@ -579,7 +610,7 @@ function LacreWorkspace() {
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
 
-  // Mi cuenta y perfil (incluye DNI para marca de agua — Item 19)
+  // Mi cuenta y perfil 
   const [accountInfo, setAccountInfo] = useState(null);
   const [profileName, setProfileName] = useState("");
   const [profileAvatar, setProfileAvatar] = useState("");
@@ -645,6 +676,10 @@ function LacreWorkspace() {
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderOutput, setRenderOutput] = useState(null);
   const [copiedRenderText, setCopiedRenderText] = useState(false);
+  const [tplDocxFile, setTplDocxFile] = useState(null);
+  const [tplDocxTitle, setTplDocxTitle] = useState("");
+  const [tplDocxCategory, setTplDocxCategory] = useState("General");
+  const [tplDocxBusy, setTplDocxBusy] = useState(false);
 
   // Auditoría SHA-256
   const [auditLogs, setAuditLogs] = useState([]);
@@ -1662,7 +1697,7 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
     setTimeout(() => setCopiedPortalUrl(false), 2000);
   };
 
-  // --- Handlers de Plantillas cifradas (Item 18) ---
+  // --- Handlers de Plantillas cifradas ---
   const handleSelectTemplate = async (tplSummary) => {
     clearFeedback();
     setTplEditorMode("view");
@@ -1755,6 +1790,51 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
     }
   };
 
+  const handleUploadDocxTemplate = async (e) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!tplDocxFile) {
+      setErrorMsg("Seleccioná un archivo .docx para subir.");
+      return;
+    }
+    if (!tplDocxFile.name.toLowerCase().endsWith(".docx")) {
+      setErrorMsg("Solo se admiten archivos Word en formato .docx.");
+      return;
+    }
+    const title = (tplDocxTitle.trim() || tplDocxFile.name.replace(/\.docx$/i, "")).slice(0, 160);
+    const category = (tplDocxCategory.trim() || "General").slice(0, 60);
+
+    setTplDocxBusy(true);
+    try {
+      const qs = new URLSearchParams({ title, category }).toString();
+      const res = await authFetch(`/templates/docx?${qs}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "X-Filename": tplDocxFile.name,
+        },
+        body: tplDocxFile,
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || "No se pudo subir la plantilla Word");
+
+      setTplDocxFile(null);
+      setTplDocxTitle("");
+      setTplDocxCategory("General");
+      setSuccessMsg(
+        `Plantilla Word guardada cifrada (${data.variables?.length || 0} campos detectados).`
+      );
+      await loadTemplates();
+      if (data.id) {
+        await handleSelectTemplate(data);
+      }
+    } catch (err) {
+      if (err.message !== "Sesión expirada") setErrorMsg(err.message);
+    } finally {
+      setTplDocxBusy(false);
+    }
+  };
+  
   const handleRenderTemplate = async (e) => {
     e.preventDefault();
     if (!selectedTemplate?.id) return;
@@ -1764,14 +1844,41 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
       return;
     }
 
+    const cleanedVars = {};
+    for (const [k, rawVal] of Object.entries(renderVars)) {
+      const trimmed = String(rawVal || "").trim();
+      if (!trimmed) continue;
+
+      const meta = getTemplateVarMeta(k);
+      if (meta.kind === "dni") {
+        const clean = sanitizeDniInput(trimmed);
+        if (!isValidOptionalDni(clean)) {
+          setErrorMsg(`"${meta.label}" debe contener entre 7 y 8 números.`);
+          return;
+        }
+        cleanedVars[k] = clean;
+      } else if (meta.kind === "cuit") {
+        const clean = sanitizeCuitInput(trimmed);
+        if (clean.length !== 11) {
+          setErrorMsg(`"${meta.label}" debe contener exactamente 11 números.`);
+          return;
+        }
+        cleanedVars[k] = clean;
+      } else if (meta.kind === "date") {
+        cleanedVars[k] = formatIsoDateToDmy(trimmed);
+      } else if (meta.kind === "email") {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+          setErrorMsg(`"${meta.label}" no tiene un formato de correo válido.`);
+          return;
+        }
+        cleanedVars[k] = trimmed;
+      } else {
+        cleanedVars[k] = trimmed;
+      }
+    }
+
     setRenderBusy(true);
     try {
-      const cleanedVars = {};
-      for (const [k, v] of Object.entries(renderVars)) {
-        const trimmed = String(v || "").trim();
-        if (trimmed) cleanedVars[k] = trimmed;
-      }
-
       const payload = {
         case_id: renderCaseId || "",
         variables: cleanedVars,
@@ -1786,17 +1893,63 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.error || "No se pudo generar el escrito");
 
-      setRenderOutput(data);
-      if (data.saved_document_id) {
-        setSuccessMsg("Escrito generado y guardado cifrado en el expediente seleccionado.");
-        if (selectedCase?.id === renderCaseId) {
-          await loadDocuments(renderCaseId);
+      const isDocxResp =
+        res.headers.get("X-Template-Format") === "docx" ||
+        (res.headers.get("Content-Type") || "").includes("wordprocessingml");
+
+      if (!res.ok) {
+        const errData = await parseJsonSafe(res);
+        throw new Error(errData.error || "No se pudo generar el escrito");
+      }
+
+      if (isDocxResp) {
+        const blob = await res.blob();
+        const fallbackName = `${(renderFilename.trim() || selectedTemplate.title || "escrito").replace(/\.docx$/i, "")}.docx`;
+        const filename = extractDownloadFilename(res.headers.get("Content-Disposition"), fallbackName);
+
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+
+        const savedDocId = res.headers.get("X-Saved-Document-Id") || "";
+        const unresolvedRaw = res.headers.get("X-Unresolved-Variables") || "";
+        const unresolvedVars = unresolvedRaw
+          ? unresolvedRaw.split(",").map((s) => s.trim()).filter(Boolean)
+          : [];
+
+        setRenderOutput({
+          format: "docx",
+          title: selectedTemplate.title,
+          filename,
+          saved_document_id: savedDocId || undefined,
+          unresolved_variables: unresolvedVars,
+        });
+
+        if (savedDocId) {
+          setSuccessMsg("Documento Word generado, descargado y guardado cifrado en el expediente.");
+          if (selectedCase?.id === renderCaseId) {
+            await loadDocuments(renderCaseId);
+          }
+        } else {
+          setSuccessMsg("Documento Word (.docx) generado y descargado.");
         }
       } else {
-        setSuccessMsg("Escrito generado de forma determinista.");
+        const data = await parseJsonSafe(res);
+        setRenderOutput({ ...data, format: "text" });
+        if (data.saved_document_id) {
+          setSuccessMsg("Escrito generado y guardado cifrado en el expediente seleccionado.");
+          if (selectedCase?.id === renderCaseId) {
+            await loadDocuments(renderCaseId);
+          }
+        } else {
+          setSuccessMsg("Escrito generado de forma determinista.");
+        }
       }
     } catch (err) {
       if (err.message !== "Sesión expirada") setErrorMsg(err.message);
@@ -2463,7 +2616,7 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
         )}
 
         {/* === FIN PASADA 2 (pegar Pasada 3 justo debajo de esta linea) === */}
-{/* ==================== TAB: EXPEDIENTES ==================== */}
+ {/* ==================== TAB: EXPEDIENTES ==================== */}
         {activeTab === "cases" && (
           <div className="space-y-6 sm:space-y-8">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
@@ -3187,6 +3340,64 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
               </button>
             </div>
 
+            <form
+            onSubmit={handleUploadDocxTemplate}
+            className="rounded-2xl border border-[#D8D4C8] bg-white p-5 space-y-3"
+          >
+            <div>
+              <h4 className="font-editorial text-xl font-medium text-[#1C1E1C]">
+                Subir plantilla Word (.docx)
+              </h4>
+              <p className="text-xs text-[#6B7068] mt-0.5">
+                Conserva membretes, tablas y estilos. Usá campos como{" "}
+                <code className="font-code text-[#3E5236]">{"{{cliente}}"}</code>,{" "}
+                <code className="font-code text-[#3E5236]">{"{{dni}}"}</code> o{" "}
+                <code className="font-code text-[#3E5236]">{"{{fecha}}"}</code> dentro de tu documento.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="text"
+                maxLength={160}
+                value={tplDocxTitle}
+                onChange={(e) => setTplDocxTitle(e.target.value)}
+                placeholder="Título de la plantilla (opcional)"
+                className="rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+              />
+              <input
+                type="text"
+                maxLength={60}
+                value={tplDocxCategory}
+                onChange={(e) => setTplDocxCategory(e.target.value)}
+                placeholder="Categoría (ej. Civil, Laboral)"
+                className="rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <input
+                type="file"
+                accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                onChange={(e) => {
+                  const f = e.target.files?.[0] || null;
+                  setTplDocxFile(f);
+                  if (f && !tplDocxTitle.trim()) {
+                    setTplDocxTitle(f.name.replace(/\.docx$/i, ""));
+                  }
+                }}
+                className="block w-full text-xs text-[#3B403A] file:mr-3 file:rounded-lg file:border file:border-[#D8D4C8] file:bg-[#FCFBF9] file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-[#3E5236] hover:file:bg-[#EEF2EB] cursor-pointer"
+              />
+              <button
+                type="submit"
+                disabled={tplDocxBusy || !tplDocxFile}
+                className="shrink-0 min-h-[38px] rounded-lg bg-[#3E5236] hover:bg-[#4B6341] disabled:opacity-50 text-[#F7F6F2] px-4 py-1.5 text-xs font-medium cursor-pointer"
+              >
+                {tplDocxBusy ? "Procesando..." : "Subir .docx"}
+              </button>
+            </div>
+          </form>
+
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               {/* Listado de plantillas */}
               <section className="lg:col-span-5 rounded-2xl border border-[#E4E1D8] bg-white p-5 sm:p-6">
@@ -3235,6 +3446,11 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                           <span className="inline-block rounded-md border border-[#D8D4C8] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#4E544D] mb-1.5">
                             {t.category || "General"}
                           </span>
+                          {t.format === "docx" && (
+                              <span className="ml-2 inline-block rounded-md border border-[#C8D4C2] bg-[#EEF2EB] px-2 py-0.5 text-[11px] font-semibold uppercase text-[#3E5236] mb-1.5">
+                                WORD
+                              </span>
+                          )}
                           <p className="text-base font-semibold text-[#1C1E1C] break-words">
                             {t.title}
                           </p>
@@ -3302,18 +3518,18 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
 
                     <div>
                       <p className="text-xs font-medium text-[#3B403A] mb-1.5">
-                        Insertar variable autocompletable:
+                        Insertar campo automático en el texto:
                       </p>
                       <div className="flex flex-wrap gap-1.5">
                         {TEMPLATE_AUTO_VARS.map((v) => (
                           <button
                             key={v.key}
                             type="button"
-                            title={v.desc}
+                            title={`${v.desc} (inserta {{${v.key}}})`}
                             onClick={() => setTplContent((prev) => `${prev}{{${v.key}}}`)}
-                            className="rounded-lg border border-[#D8D4C8] bg-[#FCFBF9] hover:bg-[#EEF2EB] hover:border-[#C8D4C2] px-2.5 py-1 font-code text-xs text-[#3E5236] cursor-pointer"
+                            className="rounded-lg border border-[#D8D4C8] bg-[#FCFBF9] hover:bg-[#EEF2EB] hover:border-[#C8D4C2] px-2.5 py-1 text-xs font-medium text-[#3E5236] cursor-pointer"
                           >
-                            {`{{${v.key}}}`}
+                            + {v.label}
                           </button>
                         ))}
                       </div>
@@ -3371,6 +3587,7 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
 
                         {selectedTemplate.can_edit && (
                           <div className="flex gap-2 shrink-0">
+                            {selectedTemplate.format !== "docx" && (
                             <button
                               type="button"
                               onClick={handleStartEditTemplate}
@@ -3378,6 +3595,7 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                             >
                               Editar
                             </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleDeleteTemplate(selectedTemplate)}
@@ -3389,14 +3607,24 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                         )}
                       </div>
 
-                      <details className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5">
-                        <summary className="text-sm font-medium text-[#3B403A] cursor-pointer">
-                          Ver texto base de la plantilla ({selectedTemplate.variables?.length || 0} variables)
-                        </summary>
-                        <pre className="mt-3 whitespace-pre-wrap break-words font-code text-xs text-[#2F332E] max-h-60 overflow-y-auto">
-                          {selectedTemplate.content}
-                        </pre>
-                      </details>
+                      {selectedTemplate.format === "docx" ? (
+                        <div className="rounded-xl border border-[#C8D4C2] bg-[#EEF2EB]/60 px-4 py-3 text-xs text-[#3E5236]">
+                          Plantilla Word nativa (
+                          <strong className="font-semibold">
+                            {selectedTemplate.original_filename || "documento.docx"}
+                          </strong>
+                          ) · {selectedTemplate.variables?.length || 0} variables detectadas.
+                        </div>
+                      ) : (
+                        <details className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5">
+                          <summary className="text-sm font-medium text-[#3B403A] cursor-pointer">
+                            Ver texto base de la plantilla ({selectedTemplate.variables?.length || 0} variables)
+                          </summary>
+                          <pre className="mt-3 whitespace-pre-wrap break-words font-code text-xs text-[#2F332E] max-h-60 overflow-y-auto">
+                            {selectedTemplate.content}
+                          </pre>
+                        </details>
+                      )}
 
                       <form onSubmit={handleRenderTemplate} className="space-y-4">
                         <div>
@@ -3421,25 +3649,72 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                         {selectedTemplate.variables?.length > 0 && (
                           <div className="space-y-3">
                             <p className="text-sm font-semibold text-[#3B403A]">
-                              Variables detectadas (dejá vacío para autocompletar desde el expediente o tu perfil)
+                              Datos del escrito (dejá vacío para completar automáticamente desde el expediente o tu perfil)
                             </p>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               {selectedTemplate.variables.map((v) => {
-                                const autoMeta = TEMPLATE_AUTO_VARS.find((a) => a.key === v);
+                                const meta = getTemplateVarMeta(v);
+                                const val = renderVars[v] || "";
+                                const placeholder = meta.desc
+                                  ? `Automático: ${meta.desc}`
+                                  : `Ingresar ${meta.label.toLowerCase()}`;
+
                                 return (
                                   <div key={v}>
-                                    <label className="block text-xs font-medium text-[#3B403A] mb-1 font-code">
-                                      {`{{${v}}}`}
+                                    <label className="block text-xs font-medium text-[#3B403A] mb-1">
+                                      {meta.label}
                                     </label>
-                                    <input
-                                      type="text"
-                                      value={renderVars[v] || ""}
-                                      onChange={(e) =>
-                                        setRenderVars((prev) => ({ ...prev, [v]: e.target.value }))
-                                      }
-                                      placeholder={autoMeta ? `Auto: ${autoMeta.desc}` : `Valor para ${v}`}
-                                      className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
-                                    />
+                                    {meta.kind === "date" ? (
+                                      <input
+                                        type="date"
+                                        value={val}
+                                        onChange={(e) =>
+                                          setRenderVars((prev) => ({ ...prev, [v]: e.target.value }))
+                                        }
+                                        className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                                      />
+                                    ) : meta.kind === "dni" ? (
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        maxLength={8}
+                                        value={val}
+                                        onChange={(e) =>
+                                          setRenderVars((prev) => ({
+                                            ...prev,
+                                            [v]: sanitizeDniInput(e.target.value),
+                                          }))
+                                        }
+                                        placeholder={placeholder}
+                                        className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm font-code text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                                      />
+                                    ) : meta.kind === "cuit" ? (
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        maxLength={11}
+                                        value={val}
+                                        onChange={(e) =>
+                                          setRenderVars((prev) => ({
+                                            ...prev,
+                                            [v]: sanitizeCuitInput(e.target.value),
+                                          }))
+                                        }
+                                        placeholder="11 dígitos sin guiones"
+                                        className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm font-code text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                                      />
+                                    ) : (
+                                      <input
+                                        type={meta.kind === "email" ? "email" : "text"}
+                                        maxLength={240}
+                                        value={val}
+                                        onChange={(e) =>
+                                          setRenderVars((prev) => ({ ...prev, [v]: e.target.value }))
+                                        }
+                                        placeholder={placeholder}
+                                        className="w-full rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm text-[#1C1E1C] focus:border-[#3E5236] focus:outline-none focus:ring-2 focus:ring-[#3E5236]/20"
+                                      />
+                                    )}
                                   </div>
                                 );
                               })}
@@ -3485,36 +3760,46 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                           <h4 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                             Escrito generado
                           </h4>
-                          <div className="flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              onClick={handleCopyRenderedText}
-                              className="min-h-[38px] rounded-lg border border-[#3E5236] text-[#3E5236] hover:bg-[#EEF2EB] px-3.5 py-1.5 text-xs font-medium cursor-pointer"
-                            >
-                              {copiedRenderText ? "Texto copiado ✓" : "Copiar texto"}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleDownloadRenderedText}
-                              className="min-h-[38px] rounded-lg bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-3.5 py-1.5 text-xs font-medium cursor-pointer"
-                            >
-                              Descargar .txt
-                            </button>
-                          </div>
+                          {renderOutput.format !== "docx" && (
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={handleCopyRenderedText}
+                                className="min-h-[38px] rounded-lg bg-[#3E5236] hover:bg-[#4B6341] text-[#F7F6F2] px-4 py-1.5 text-xs font-medium cursor-pointer"
+                              >
+                                {copiedRenderText ? "Texto copiado ✓" : "Copiar texto"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleDownloadRenderedText}
+                                className="min-h-[38px] rounded-lg border border-[#D8D4C8] text-[#3B403A] hover:bg-[#F3F1EA] px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+                              >
+                                Descargar .txt
+                              </button>
+                            </div>
+                          )}
                         </div>
 
                         {renderOutput.unresolved_variables?.length > 0 && (
                           <div className="rounded-xl border border-[#E8D6B3] bg-[#FBF6EB] px-4 py-3 text-xs text-[#855D1B]">
-                            Variables pendientes sin completar:{" "}
-                            <span className="font-code font-semibold">
-                              {renderOutput.unresolved_variables.map((u) => `{{${u}}}`).join(", ")}
-                            </span>
+                            Campos pendientes sin completar:{" "}
+                            <strong className="font-semibold">
+                              {renderOutput.unresolved_variables
+                                .map((u) => getTemplateVarMeta(u).label)
+                                .join(", ")}
+                            </strong>
                           </div>
                         )}
 
-                        <pre className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-4 whitespace-pre-wrap break-words font-code text-sm text-[#1C1E1C] max-h-[28rem] overflow-y-auto">
-                          {renderOutput.rendered_text}
-                        </pre>
+                        {renderOutput.format === "docx" ? (
+                          <div className="rounded-xl border border-[#C8D4C2] bg-[#EEF2EB]/60 p-4 text-sm text-[#3E5236]">
+                            Se descargó <strong className="font-semibold">{renderOutput.filename}</strong> conservando el formato original del estudio.
+                          </div>
+                        ) : (
+                          <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-5 sm:p-6 whitespace-pre-wrap break-words text-[15px] leading-relaxed text-[#1C1E1C] max-h-[28rem] overflow-y-auto">
+                            {renderOutput.rendered_text}
+                          </div>
+                        )}
                       </div>
                     )}
                   </>
@@ -3523,8 +3808,6 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
             </div>
           </div>
         )}
-
-        {/* === FIN PASADA 3 (pegar Pasada 4 justo debajo de esta linea) === */}
 {/* ==================== TAB: PLAZOS PROCESALES ==================== */}
         {activeTab === "deadlines" && (
           <div className="space-y-6 sm:space-y-8">
