@@ -13,6 +13,8 @@ add_executable(boveda_server
     src/main.cpp
     src/crypto.cpp
     src/mailer.cpp
+    src/core/helpers.cpp
+    src/routes/custody_routes.cpp
 )
 
 target_include_directories(boveda_server PRIVATE
@@ -23,13 +25,6 @@ target_include_directories(boveda_server PRIVATE
 target_link_libraries(boveda_server PRIVATE
     PkgConfig::PQXX
     OpenSSL::Crypto
-    pthread
-)
-
-target_link_libraries(boveda_server PRIVATE
-    PkgConfig::PQXX
-    OpenSSL::Crypto
     CURL::libcurl
     pthread
 )
-
