@@ -28,13 +28,17 @@ export default function ExportZipButton({ token, caseId, caseTitle, onNotify, cl
         type="button"
         onClick={handleExport}
         disabled={loading || !caseId}
-        className={`inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+        className={`inline-flex items-center gap-2 rounded-xl border border-[#D8D4C8] bg-[#FCFBF9] px-3.5 py-2 text-sm font-medium text-[#1C1E1C] transition-colors hover:bg-[#F2EFE8] hover:border-[#C7C2B4] cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
         title="Descargar expediente completo en ZIP (documentos + manifest + constancia PDF)"
       >
-        {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderArchive className="h-4 w-4 text-emerald-600" />}
+        {loading ? (
+          <Loader2 className="h-4 w-4 animate-spin text-[#3E5236]" />
+        ) : (
+          <FolderArchive className="h-4 w-4 text-[#3E5236]" />
+        )}
         <span>{loading ? 'Empaquetando ZIP...' : 'Exportar ZIP'}</span>
       </button>
-      {error && <span className="text-xs text-red-600">{error}</span>}
+      {error && <span className="text-xs text-red-700">{error}</span>}
     </div>
   );
 }
