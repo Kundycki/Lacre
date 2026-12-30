@@ -3,6 +3,7 @@
 #include "core/app_context.hpp"
 #include "core/helpers.hpp"
 #include "routes/custody_routes.hpp"
+#include "routes/business_days_routes.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -4075,6 +4076,7 @@ int main() {
     register_audit_routes(app, ctx);
     register_deadline_routes(app, ctx);
     register_custody_routes(app, ctx);
+    register_business_days_routes(app, ctx);
 
     std::atomic<bool> stop_worker{false};
     std::mutex worker_mtx;

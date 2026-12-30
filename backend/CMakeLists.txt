@@ -15,6 +15,7 @@ add_executable(boveda_server
     src/mailer.cpp
     src/core/helpers.cpp
     src/routes/custody_routes.cpp
+    src/routes/business_days_routes.cpp
 )
 
 target_include_directories(boveda_server PRIVATE
