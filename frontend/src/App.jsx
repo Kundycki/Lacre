@@ -3718,7 +3718,7 @@ const tplFmtHeader = res.headers.get("X-Template-Format") || "";
                                 const val = renderVars[v] || "";
                                 const placeholder =
                                   !renderCaseId && CASE_AUTO_VARS.has(v)
-                                  ? `Automático: ${meta.autoHint}`
+                                  ? "Completar manualmente (o vinculá un expediente)"
                                   : `Ingresar ${meta.label.toLowerCase()}`;
 
                                 return (

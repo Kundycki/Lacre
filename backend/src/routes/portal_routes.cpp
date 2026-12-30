@@ -1,0 +1,1 @@
+// TODO: mover register_portal_routes desde main.cpp (magic-links y /portal/*).
