@@ -38,6 +38,9 @@ extern char** environ;
 
 namespace fs = std::filesystem;
 
+using CrowApp = crow::App<crow::CORSHandler>;
+using MasterKey = decltype(boveda::crypto::parse_key_hex(std::string{}));
+
 struct AuthClaims {
     std::string user_id;
     std::string tenant_id;
@@ -268,6 +271,117 @@ private:
     std::mutex mtx_;
     std::unordered_map<std::string, std::vector<std::chrono::steady_clock::time_point>> buckets_;
 };
+
+// =========================================================================
+// CONFIGURACION Y CONTEXTO COMPARTIDO (BASE PARA MODULARIZACION)
+// =========================================================================
+
+struct AppConfig {
+    std::string app_env = "development";
+    bool is_prod = false;
+    int port = 8080;
+    std::size_t max_upload_bytes = 26214400;
+    std::string conn_str;
+    MasterKey master_key{};
+    std::string jwt_secret;
+    fs::path vault_dir;
+    WatermarkConfig wm_cfg;
+    boveda::mailer::SmtpConfig smtp_cfg;
+    int worker_interval_sec = 60;
+    int worker_window_hours = 48;
+    bool allow_public_register = false;
+    std::string frontend_url = "http://localhost:5173";
+    std::string cors_origin = "*";
+};
+
+struct AppContext {
+    AppConfig cfg;
+    SimpleRateLimiter login_limiter{15, std::chrono::seconds(300)};
+    SimpleRateLimiter auth_write_limiter{10, std::chrono::seconds(600)};
+    SimpleRateLimiter portal_limiter{60, std::chrono::seconds(300)};
+
+    explicit AppContext(AppConfig config) : cfg(std::move(config)) {}
+};
+
+static std::optional<AppConfig> load_config() {
+    AppConfig cfg;
+    cfg.app_env = trim_copy(get_env_or("BOVEDA_ENV", "development"));
+    cfg.is_prod = (cfg.app_env == "production" || cfg.app_env == "prod");
+    cfg.port = std::clamp(std::stoi(get_env_or("PORT", "8080")), 1, 65535);
+    cfg.max_upload_bytes = static_cast<std::size_t>(
+        std::max<long long>(1024 * 1024, std::stoll(get_env_or("MAX_UPLOAD_BYTES", "26214400")))
+    );
+
+    cfg.conn_str = get_env_or(
+        "DATABASE_URL",
+        "host=127.0.0.1 port=5432 dbname=boveda_db user=boveda_app password=boveda_app_dev_password"
+    );
+
+    if (cfg.is_prod && cfg.conn_str.find("boveda_app_dev_password") != std::string::npos) {
+        std::cerr << "[FATAL] BOVEDA_ENV=production no permite usar la contrasena de desarrollo de PostgreSQL.\n";
+        return std::nullopt;
+    }
+
+    const char* env_master_key = std::getenv("BOVEDA_MASTER_KEY");
+    std::string master_key_hex;
+    if (env_master_key != nullptr && *env_master_key != '\0') {
+        master_key_hex = env_master_key;
+    } else if (cfg.is_prod) {
+        std::cerr << "[FATAL] Falta BOVEDA_MASTER_KEY (64 caracteres hex) en modo production.\n";
+        return std::nullopt;
+    } else {
+        master_key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::cerr << "[WARN] Usando BOVEDA_MASTER_KEY de desarrollo (solo permitido fuera de production).\n";
+    }
+
+    try {
+        cfg.master_key = boveda::crypto::parse_key_hex(master_key_hex);
+    } catch (const std::exception& ex) {
+        std::cerr << "[FATAL] BOVEDA_MASTER_KEY invalida: " << ex.what() << "\n";
+        return std::nullopt;
+    }
+
+    const char* env_jwt_secret = std::getenv("BOVEDA_JWT_SECRET");
+    if (env_jwt_secret != nullptr && *env_jwt_secret != '\0') {
+        cfg.jwt_secret = env_jwt_secret;
+    } else if (cfg.is_prod) {
+        std::cerr << "[FATAL] Falta BOVEDA_JWT_SECRET en modo production.\n";
+        return std::nullopt;
+    } else {
+        cfg.jwt_secret = "dev-jwt-secret-change-in-production";
+        std::cerr << "[WARN] Usando BOVEDA_JWT_SECRET de desarrollo (solo permitido fuera de production).\n";
+    }
+
+    if (cfg.is_prod && cfg.jwt_secret.size() < 32) {
+        std::cerr << "[FATAL] BOVEDA_JWT_SECRET debe tener al menos 32 caracteres en modo production.\n";
+        return std::nullopt;
+    }
+
+    cfg.vault_dir = get_env_or("VAULT_DIR", "./vault_storage");
+    fs::create_directories(cfg.vault_dir);
+
+    cfg.wm_cfg.enabled = (get_env_or("PDF_WATERMARK_ENABLED", "1") != "0");
+    cfg.wm_cfg.python_bin = get_env_or("PDF_WATERMARK_PYTHON", "python3");
+    cfg.wm_cfg.script_path = get_env_or("PDF_WATERMARK_SCRIPT", "/app/scripts/watermark_pdf.py");
+
+    cfg.smtp_cfg.host = get_env_or("SMTP_HOST", "127.0.0.1");
+    cfg.smtp_cfg.port = std::stoi(get_env_or("SMTP_PORT", "1025"));
+    cfg.smtp_cfg.from = get_env_or("SMTP_FROM", "alertas@lacre.local");
+    cfg.smtp_cfg.user = get_env_or("SMTP_USER", "");
+    cfg.smtp_cfg.pass = get_env_or("SMTP_PASS", "");
+    cfg.smtp_cfg.use_tls = (get_env_or("SMTP_USE_TLS", "0") == "1");
+    if (cfg.is_prod && !cfg.smtp_cfg.use_tls) {
+        std::cerr << "[WARN] SMTP_USE_TLS=0 en modo production: el correo saldra sin cifrado TLS.\n";
+    }
+
+    cfg.worker_interval_sec = std::max(5, std::stoi(get_env_or("ALERT_WORKER_INTERVAL_SEC", "60")));
+    cfg.worker_window_hours = std::max(1, std::stoi(get_env_or("ALERT_WINDOW_HOURS", "48")));
+    cfg.allow_public_register = (get_env_or("ALLOW_PUBLIC_REGISTER", "0") == "1");
+    cfg.frontend_url = get_env_or("FRONTEND_URL", "http://localhost:5173");
+    cfg.cors_origin = get_env_or("CORS_ORIGIN", cfg.is_prod ? cfg.frontend_url : "*");
+
+    return cfg;
+}
 
 static bool is_valid_role(const std::string& role) {
     return role == "admin" || role == "lawyer";
@@ -996,135 +1110,15 @@ static bool is_valid_domain(const std::string& d) {
     return true;
 }
 
-int main() {
-    const std::string app_env = get_env_or("BOVEDA_ENV", "development");
-    const bool is_prod = (app_env == "production" || app_env == "prod");
-    const int port = std::clamp(std::stoi(get_env_or("PORT", "8080")), 1, 65535);
-    const std::size_t max_upload_bytes = static_cast<std::size_t>(
-        std::max<long long>(1024 * 1024, std::stoll(get_env_or("MAX_UPLOAD_BYTES", "26214400")))
-    );
+// === FIN TANDA 1 (pegar Tanda 2 justo debajo de esta linea) ===
+// =========================================================================
+// RUTAS: HEALTH Y AUTENTICACION
+// =========================================================================
 
-    const std::string conn_str = get_env_or(
-        "DATABASE_URL",
-        "host=127.0.0.1 port=5432 dbname=boveda_db user=boveda_app password=boveda_app_dev_password"
-    );
-
-    if (is_prod && conn_str.find("boveda_app_dev_password") != std::string::npos) {
-        std::cerr << "[FATAL] BOVEDA_ENV=production no permite usar la contrasena de desarrollo de PostgreSQL.\n";
-        return 1;
-    }
-
-    const char* env_master_key = std::getenv("BOVEDA_MASTER_KEY");
-    std::string master_key_hex;
-    if (env_master_key != nullptr && *env_master_key != '\0') {
-        master_key_hex = env_master_key;
-    } else if (is_prod) {
-        std::cerr << "[FATAL] Falta BOVEDA_MASTER_KEY (64 caracteres hex) en modo production.\n";
-        return 1;
-    } else {
-        master_key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        std::cerr << "[WARN] Usando BOVEDA_MASTER_KEY de desarrollo (solo permitido fuera de production).\n";
-    }
-
-    decltype(boveda::crypto::parse_key_hex(master_key_hex)) master_key{};
-    try {
-        master_key = boveda::crypto::parse_key_hex(master_key_hex);
-    } catch (const std::exception& ex) {
-        std::cerr << "[FATAL] BOVEDA_MASTER_KEY invalida: " << ex.what() << "\n";
-        return 1;
-    }
-
-    const char* env_jwt_secret = std::getenv("BOVEDA_JWT_SECRET");
-    std::string jwt_secret;
-    if (env_jwt_secret != nullptr && *env_jwt_secret != '\0') {
-        jwt_secret = env_jwt_secret;
-    } else if (is_prod) {
-        std::cerr << "[FATAL] Falta BOVEDA_JWT_SECRET en modo production.\n";
-        return 1;
-    } else {
-        jwt_secret = "dev-jwt-secret-change-in-production";
-        std::cerr << "[WARN] Usando BOVEDA_JWT_SECRET de desarrollo (solo permitido fuera de production).\n";
-    }
-
-    if (is_prod && jwt_secret.size() < 32) {
-        std::cerr << "[FATAL] BOVEDA_JWT_SECRET debe tener al menos 32 caracteres en modo production.\n";
-        return 1;
-    }
-
-    const fs::path vault_dir = get_env_or("VAULT_DIR", "./vault_storage");
-    fs::create_directories(vault_dir);
-
-    WatermarkConfig wm_cfg;
-    wm_cfg.enabled = (get_env_or("PDF_WATERMARK_ENABLED", "1") != "0");
-    wm_cfg.python_bin = get_env_or("PDF_WATERMARK_PYTHON", "python3");
-    wm_cfg.script_path = get_env_or("PDF_WATERMARK_SCRIPT", "/app/scripts/watermark_pdf.py");
-
-    boveda::mailer::SmtpConfig smtp_cfg;
-    smtp_cfg.host = get_env_or("SMTP_HOST", "127.0.0.1");
-    smtp_cfg.port = std::stoi(get_env_or("SMTP_PORT", "1025"));
-    smtp_cfg.from = get_env_or("SMTP_FROM", "alertas@lacre.local");
-    smtp_cfg.user = get_env_or("SMTP_USER", "");
-    smtp_cfg.pass = get_env_or("SMTP_PASS", "");
-    smtp_cfg.use_tls = (get_env_or("SMTP_USE_TLS", "0") == "1");
-    if (is_prod && !smtp_cfg.use_tls) {
-        std::cerr << "[WARN] SMTP_USE_TLS=0 en modo production: el correo saldra sin cifrado TLS.\n";
-    }
-
-    const int worker_interval_sec = std::max(5, std::stoi(get_env_or("ALERT_WORKER_INTERVAL_SEC", "60")));
-    const int worker_window_hours = std::max(1, std::stoi(get_env_or("ALERT_WINDOW_HOURS", "48")));
-
-    SimpleRateLimiter login_limiter(15, std::chrono::seconds(300));
-    SimpleRateLimiter auth_write_limiter(10, std::chrono::seconds(600));
-    SimpleRateLimiter portal_limiter(60, std::chrono::seconds(300));
-
-    std::atomic<bool> stop_worker{false};
-    std::mutex worker_mtx;
-    std::condition_variable worker_cv;
-
-    std::thread alert_worker([&]() {
-        std::cout << "[WORKER] Vigilante de plazos iniciado (cada " << worker_interval_sec
-                  << "s, ventana " << worker_window_hours << "h)\n";
-        while (!stop_worker.load()) {
-            try {
-                const long long sent = run_alert_worker_cycle(conn_str, smtp_cfg, worker_window_hours);
-                if (sent > 0) {
-                    std::cout << "[WORKER] Despachadas " << sent << " alerta(s) automaticas.\n";
-                }
-            } catch (const std::exception& ex) {
-                std::cerr << "[WORKER][ERROR] Ciclo fallido: " << ex.what() << "\n";
-            }
-
-            std::unique_lock<std::mutex> lock(worker_mtx);
-            worker_cv.wait_for(
-                lock,
-                std::chrono::seconds(worker_interval_sec),
-                [&]() { return stop_worker.load(); }
-            );
-        }
-        std::cout << "[WORKER] Vigilante de plazos detenido limpiamente.\n";
-    });
-
-    crow::App<crow::CORSHandler> app;
-    const std::string cors_origin = get_env_or(
-        "CORS_ORIGIN",
-        is_prod ? get_env_or("FRONTEND_URL", "http://localhost:5173") : "*"
-    );
-    auto& cors = app.get_middleware<crow::CORSHandler>();
-    cors.global()
-        .origin(cors_origin)
-        .headers("Authorization", "Content-Type", "X-Filename")
-        .methods(
-            crow::HTTPMethod::GET,
-            crow::HTTPMethod::POST,
-            crow::HTTPMethod::PUT,
-            crow::HTTPMethod::PATCH,
-            crow::HTTPMethod::DELETE,
-            crow::HTTPMethod::OPTIONS
-        );
-
-    CROW_ROUTE(app, "/health")([conn_str, is_prod]() {
+static void register_health_and_auth_routes(CrowApp& app, AppContext& ctx) {
+    CROW_ROUTE(app, "/health")([&ctx]() {
         try {
-            pqxx::connection conn(conn_str);
+            pqxx::connection conn(ctx.cfg.conn_str);
             pqxx::work tx(conn);
             auto row = tx.exec1("SELECT 1");
             tx.commit();
@@ -1137,23 +1131,19 @@ int main() {
             std::cerr << "[ERROR] /health: " << ex.what() << "\n";
             crow::json::wvalue err;
             err["status"] = "error";
-            if (!is_prod) {
+            if (!ctx.cfg.is_prod) {
                 err["detail"] = ex.what();
             }
             return crow::response(500, err);
         }
     });
 
-    // =========================================================================
-    // AUTENTICACION
-    // =========================================================================
-
     CROW_ROUTE(app, "/auth/register").methods(crow::HTTPMethod::POST)(
-        [conn_str, is_prod, &auth_write_limiter](const crow::request& req) {
-            if (get_env_or("ALLOW_PUBLIC_REGISTER", "0") != "1") {
+        [&ctx](const crow::request& req) {
+            if (!ctx.cfg.allow_public_register) {
                 return json_error(403, "Registro publico deshabilitado. Solicita una invitacion a tu administrador.");
             }
-            if (!auth_write_limiter.allow("register:" + extract_client_ip(req))) {
+            if (!ctx.auth_write_limiter.allow("register:" + extract_client_ip(req))) {
                 return json_error(429, "Demasiados intentos. Espera unos minutos antes de reintentar.");
             }
 
@@ -1186,7 +1176,7 @@ int main() {
             try {
                 const std::string pw_hash = boveda::crypto::hash_password(password);
 
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
@@ -1207,13 +1197,13 @@ int main() {
                 res["role"] = role;
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /auth/register", ex, is_prod, "No se pudo registrar el usuario");
+                return handle_exception(400, "POST /auth/register", ex, ctx.cfg.is_prod, "No se pudo registrar el usuario");
             }
         }
     );
 
     CROW_ROUTE(app, "/auth/login").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, is_prod, &login_limiter](const crow::request& req) {
+        [&ctx](const crow::request& req) {
             auto body = crow::json::load(req.body);
             const auto email_opt = json_opt_string(body, "email");
             const auto password_opt = json_opt_string(body, "password");
@@ -1224,12 +1214,12 @@ int main() {
             const std::string email = to_lower_copy(trim_copy(*email_opt));
             const std::string password = *password_opt;
             const std::string rate_key = "login:" + extract_client_ip(req) + ":" + email;
-            if (!login_limiter.allow(rate_key)) {
+            if (!ctx.login_limiter.allow(rate_key)) {
                 return json_error(429, "Demasiados intentos de inicio de sesion. Espera 5 minutos.");
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
 
                 auto rows = tx.exec_params(
@@ -1255,7 +1245,7 @@ int main() {
                 claims["iat"] = now;
                 claims["exp"] = now + 3600;
 
-                const std::string token = boveda::crypto::jwt_sign_hs256(claims.dump(), jwt_secret);
+                const std::string token = boveda::crypto::jwt_sign_hs256(claims.dump(), ctx.cfg.jwt_secret);
 
                 crow::json::wvalue res;
                 res["token"] = token;
@@ -1264,14 +1254,14 @@ int main() {
                 res["expires_in"] = 3600;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "POST /auth/login", ex, is_prod, "Error interno de autenticacion");
+                return handle_exception(500, "POST /auth/login", ex, ctx.cfg.is_prod, "Error interno de autenticacion");
             }
         }
     );
 
     CROW_ROUTE(app, "/auth/accept-invite").methods(crow::HTTPMethod::POST)(
-        [conn_str, is_prod, &auth_write_limiter](const crow::request& req) {
-            if (!auth_write_limiter.allow("invite:" + extract_client_ip(req))) {
+        [&ctx](const crow::request& req) {
+            if (!ctx.auth_write_limiter.allow("invite:" + extract_client_ip(req))) {
                 return json_error(429, "Demasiados intentos. Espera unos minutos antes de reintentar.");
             }
 
@@ -1294,7 +1284,7 @@ int main() {
             try {
                 const std::string token_hash = boveda::crypto::sha256_hex(raw_token);
 
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
 
                 auto inv = tx.exec_params(
@@ -1337,24 +1327,26 @@ int main() {
                 res["role"] = role;
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /auth/accept-invite", ex, is_prod, "No se pudo activar la invitacion");
+                return handle_exception(400, "POST /auth/accept-invite", ex, ctx.cfg.is_prod, "No se pudo activar la invitacion");
             }
         }
     );
+}
 
-    // =========================================================================
-    // MI CUENTA Y DIRECTORIO DE EQUIPO
-    // =========================================================================
+// =========================================================================
+// RUTAS: MI CUENTA, EQUIPO Y DOMINIOS AUTORIZADOS
+// =========================================================================
 
+static void register_account_and_team_routes(CrowApp& app, AppContext& ctx) {
     CROW_ROUTE(app, "/account/me").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1385,14 +1377,14 @@ int main() {
                 res["dni"] = r[7].as<std::string>();
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "GET /account/me", ex, is_prod, "No se pudo consultar la cuenta");
+                return handle_exception(500, "GET /account/me", ex, ctx.cfg.is_prod, "No se pudo consultar la cuenta");
             }
         }
     );
 
     CROW_ROUTE(app, "/account/profile").methods(crow::HTTPMethod::PATCH)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1450,7 +1442,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1489,14 +1481,14 @@ int main() {
                 res["dni"] = updated[2].as<std::string>();
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "PATCH /account/profile", ex, is_prod, "No se pudo actualizar el perfil");
+                return handle_exception(500, "PATCH /account/profile", ex, ctx.cfg.is_prod, "No se pudo actualizar el perfil");
             }
         }
     );
 
     CROW_ROUTE(app, "/account/password").methods(crow::HTTPMethod::PATCH)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1513,7 +1505,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1542,20 +1534,20 @@ int main() {
                 res["message"] = "Password actualizada correctamente";
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "PATCH /account/password", ex, is_prod, "No se pudo actualizar la password");
+                return handle_exception(500, "PATCH /account/password", ex, ctx.cfg.is_prod, "No se pudo actualizar la password");
             }
         }
     );
 
     CROW_ROUTE(app, "/team/members").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1587,14 +1579,14 @@ int main() {
                 res["members"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "GET /team/members", ex, is_prod, "No se pudo obtener el equipo");
+                return handle_exception(500, "GET /team/members", ex, ctx.cfg.is_prod, "No se pudo obtener el equipo");
             }
         }
     );
 
     CROW_ROUTE(app, "/team/invitations").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1603,7 +1595,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1633,14 +1625,14 @@ int main() {
                 res["invitations"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "GET /team/invitations", ex, is_prod, "No se pudieron listar invitaciones");
+                return handle_exception(500, "GET /team/invitations", ex, ctx.cfg.is_prod, "No se pudieron listar invitaciones");
             }
         }
     );
 
     CROW_ROUTE(app, "/team/invitations").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, smtp_cfg, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1667,7 +1659,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1702,9 +1694,7 @@ int main() {
 
                 const std::string inv_id = inserted[0].as<std::string>();
                 const std::string expires_at = inserted[1].as<std::string>();
-
-                const std::string frontend_url = get_env_or("FRONTEND_URL", "http://localhost:5173");
-                const std::string invite_link = frontend_url + "/?invite=" + raw_token;
+                const std::string invite_link = ctx.cfg.frontend_url + "/?invite=" + raw_token;
 
                 const std::string mail_body =
                     "Fuiste invitado a unirte a " + tenant_name + " en Lacre.\r\n\r\n"
@@ -1713,7 +1703,7 @@ int main() {
                     invite_link + "\r\n";
 
                 boveda::mailer::send_mail(
-                    smtp_cfg,
+                    ctx.cfg.smtp_cfg,
                     email,
                     "[Lacre] Invitacion a " + tenant_name,
                     mail_body
@@ -1729,14 +1719,14 @@ int main() {
                 res["expires_at"] = expires_at;
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /team/invitations", ex, is_prod, "No se pudo crear o enviar la invitacion");
+                return handle_exception(400, "POST /team/invitations", ex, ctx.cfg.is_prod, "No se pudo crear o enviar la invitacion");
             }
         }
     );
 
     CROW_ROUTE(app, "/admin/allowed-domains").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1745,7 +1735,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1764,14 +1754,14 @@ int main() {
                 res["domains"] = std::move(domains);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "GET /admin/allowed-domains", ex, is_prod, "No se pudieron listar dominios");
+                return handle_exception(500, "GET /admin/allowed-domains", ex, ctx.cfg.is_prod, "No se pudieron listar dominios");
             }
         }
     );
 
     CROW_ROUTE(app, "/admin/allowed-domains").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1791,7 +1781,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1826,14 +1816,14 @@ int main() {
                 res["domains"] = std::move(domains);
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "POST /admin/allowed-domains", ex, is_prod, "No se pudo agregar el dominio");
+                return handle_exception(500, "POST /admin/allowed-domains", ex, ctx.cfg.is_prod, "No se pudo agregar el dominio");
             }
         }
     );
 
     CROW_ROUTE(app, "/admin/allowed-domains").methods(crow::HTTPMethod::DELETE)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1848,7 +1838,7 @@ int main() {
             const std::string domain = normalize_domain(raw_domain);
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1890,25 +1880,26 @@ int main() {
                 res["domains"] = std::move(domains);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "DELETE /admin/allowed-domains", ex, is_prod, "No se pudo eliminar el dominio");
+                return handle_exception(500, "DELETE /admin/allowed-domains", ex, ctx.cfg.is_prod, "No se pudo eliminar el dominio");
             }
         }
     );
+}
 
-    // === FIN PASADA 1 (pegar Pasada 2 justo debajo de esta linea) ===
 // =========================================================================
-    // EXPEDIENTES (ETHICAL WALL + CIERRE + ESTADO CLIENTE + PERMISOS + BREAK-GLASS)
-    // =========================================================================
+// RUTAS: EXPEDIENTES (ETHICAL WALL, PERMISOS Y MODO EMERGENCIA)
+// =========================================================================
 
+static void register_case_routes(CrowApp& app, AppContext& ctx) {
     CROW_ROUTE(app, "/cases").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -1949,14 +1940,14 @@ int main() {
                 res["cases"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /cases", ex, is_prod, "No se pudieron listar expedientes");
+                return handle_exception(400, "GET /cases", ex, ctx.cfg.is_prod, "No se pudieron listar expedientes");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -1981,7 +1972,7 @@ int main() {
             const std::string status_note = raw_note.empty() ? "En tramite" : raw_note;
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
@@ -2006,14 +1997,14 @@ int main() {
                 res["access_level"] = "owner";
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /cases", ex, is_prod, "No se pudo crear el expediente");
+                return handle_exception(400, "POST /cases", ex, ctx.cfg.is_prod, "No se pudo crear el expediente");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/client-status").methods(crow::HTTPMethod::PATCH)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2032,7 +2023,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2052,14 +2043,14 @@ int main() {
                 res["client_status_note"] = note;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "PATCH /cases/client-status", ex, is_prod, "No se pudo actualizar el estado del cliente");
+                return handle_exception(400, "PATCH /cases/client-status", ex, ctx.cfg.is_prod, "No se pudo actualizar el estado del cliente");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/close").methods(crow::HTTPMethod::PATCH)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2068,7 +2059,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2095,14 +2086,14 @@ int main() {
                 res["closed_at"] = updated[0][0].as<std::string>();
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "PATCH /cases/close", ex, is_prod, "No se pudo cerrar el expediente");
+                return handle_exception(400, "PATCH /cases/close", ex, ctx.cfg.is_prod, "No se pudo cerrar el expediente");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/permissions").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2111,7 +2102,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2159,14 +2150,14 @@ int main() {
                 res["permissions"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /cases/permissions", ex, is_prod, "No se pudieron consultar permisos");
+                return handle_exception(400, "GET /cases/permissions", ex, ctx.cfg.is_prod, "No se pudieron consultar permisos");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/permissions").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2204,7 +2195,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2261,14 +2252,14 @@ int main() {
                 res["expires_at"] = inserted[1].as<std::string>();
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /cases/permissions", ex, is_prod, "No se pudo otorgar el permiso");
+                return handle_exception(400, "POST /cases/permissions", ex, ctx.cfg.is_prod, "No se pudo otorgar el permiso");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/permissions/<string>").methods(crow::HTTPMethod::DELETE)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id, const std::string& perm_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id, const std::string& perm_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2277,7 +2268,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2303,14 +2294,14 @@ int main() {
                 res["revoked"] = true;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "DELETE /cases/permissions", ex, is_prod, "No se pudo revocar el permiso");
+                return handle_exception(400, "DELETE /cases/permissions", ex, ctx.cfg.is_prod, "No se pudo revocar el permiso");
             }
         }
     );
 
     CROW_ROUTE(app, "/admin/cases/directory").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2319,7 +2310,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2363,14 +2354,14 @@ int main() {
                 res["cases"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "GET /admin/cases/directory", ex, is_prod, "No se pudo consultar el directorio");
+                return handle_exception(500, "GET /admin/cases/directory", ex, ctx.cfg.is_prod, "No se pudo consultar el directorio");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/emergency-access").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, smtp_cfg, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2398,7 +2389,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2449,7 +2440,7 @@ int main() {
                     "Tu titularidad permanece intacta y toda actividad queda sellada en la cadena de auditoria SHA-256.\r\n";
 
                 boveda::mailer::send_mail(
-                    smtp_cfg,
+                    ctx.cfg.smtp_cfg,
                     owner_email,
                     "[Lacre - ALERTA BREAK-GLASS] Acceso de emergencia a: " + case_title,
                     mail_body
@@ -2465,14 +2456,14 @@ int main() {
                 res["notified_owner"] = owner_email;
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /cases/emergency-access", ex, is_prod, "No se pudo activar el modo emergencia");
+                return handle_exception(400, "POST /cases/emergency-access", ex, ctx.cfg.is_prod, "No se pudo activar el modo emergencia");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/emergency-access/end").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2484,7 +2475,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2509,18 +2500,21 @@ int main() {
                 res["ended"] = true;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /cases/emergency-access/end", ex, is_prod, "No se pudo finalizar el modo emergencia");
+                return handle_exception(400, "POST /cases/emergency-access/end", ex, ctx.cfg.is_prod, "No se pudo finalizar el modo emergencia");
             }
         }
     );
+}
 
-    // =========================================================================
-    // PORTAL DE CLIENTE "CERO FRICCION" — MAGIC LINKS (ITEM 16)
-    // =========================================================================
+// === FIN TANDA 2 (pegar Tanda 3 justo debajo de esta linea) ===
+// =========================================================================
+// RUTAS: PORTAL DE CLIENTE "CERO FRICCION" — MAGIC LINKS (ITEM 16)
+// =========================================================================
 
+static void register_portal_routes(CrowApp& app, AppContext& ctx) {
     CROW_ROUTE(app, "/cases/<string>/magic-links").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2529,7 +2523,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2571,14 +2565,14 @@ int main() {
                 res["magic_links"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /cases/magic-links", ex, is_prod, "No se pudieron listar enlaces de cliente");
+                return handle_exception(400, "GET /cases/magic-links", ex, ctx.cfg.is_prod, "No se pudieron listar enlaces de cliente");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/magic-links").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, smtp_cfg, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2616,7 +2610,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2655,8 +2649,7 @@ int main() {
 
                 const std::string link_id = inserted[0].as<std::string>();
                 const std::string expires_at = inserted[1].as<std::string>();
-                const std::string frontend_url = get_env_or("FRONTEND_URL", "http://localhost:5173");
-                const std::string portal_url = frontend_url + "/?portal=" + raw_token;
+                const std::string portal_url = ctx.cfg.frontend_url + "/?portal=" + raw_token;
 
                 if (!send_email.empty()) {
                     const std::string mail_body =
@@ -2665,7 +2658,7 @@ int main() {
                         "Podes ingresar sin contrasena desde el siguiente enlace seguro (valido hasta " + expires_at + "):\r\n" +
                         portal_url + "\r\n";
                     boveda::mailer::send_mail(
-                        smtp_cfg,
+                        ctx.cfg.smtp_cfg,
                         send_email,
                         "[Lacre] Acceso seguro a tu expediente - " + tenant_name,
                         mail_body
@@ -2685,14 +2678,14 @@ int main() {
                 res["expires_at"] = expires_at;
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /cases/magic-links", ex, is_prod, "No se pudo crear el enlace para cliente");
+                return handle_exception(400, "POST /cases/magic-links", ex, ctx.cfg.is_prod, "No se pudo crear el enlace para cliente");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/magic-links/<string>").methods(crow::HTTPMethod::DELETE)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id, const std::string& link_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id, const std::string& link_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2701,7 +2694,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -2727,14 +2720,14 @@ int main() {
                 res["revoked"] = true;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "DELETE /cases/magic-links", ex, is_prod, "No se pudo revocar el enlace");
+                return handle_exception(400, "DELETE /cases/magic-links", ex, ctx.cfg.is_prod, "No se pudo revocar el enlace");
             }
         }
     );
 
     CROW_ROUTE(app, "/portal/<string>").methods(crow::HTTPMethod::GET)(
-        [conn_str, is_prod, &portal_limiter](const crow::request& req, const std::string& raw_token) {
-            if (!portal_limiter.allow("portal:" + extract_client_ip(req))) {
+        [&ctx](const crow::request& req, const std::string& raw_token) {
+            if (!ctx.portal_limiter.allow("portal:" + extract_client_ip(req))) {
                 return json_error(429, "Demasiadas consultas al portal. Intenta nuevamente en unos minutos.");
             }
             const std::string token = trim_copy(raw_token);
@@ -2744,7 +2737,7 @@ int main() {
 
             try {
                 const std::string token_hash = boveda::crypto::sha256_hex(token);
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
 
                 auto link_rows = tx.exec_params(
@@ -2818,16 +2811,14 @@ int main() {
                 res["documents"] = std::move(docs);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /portal", ex, is_prod, "No se pudo abrir el portal del cliente");
+                return handle_exception(400, "GET /portal", ex, ctx.cfg.is_prod, "No se pudo abrir el portal del cliente");
             }
         }
     );
 
     CROW_ROUTE(app, "/portal/<string>/documents/<string>").methods(crow::HTTPMethod::GET)(
-        [conn_str, master_key, vault_dir, wm_cfg, is_prod, &portal_limiter](
-            const crow::request& req, const std::string& raw_token, const std::string& doc_id
-        ) {
-            if (!portal_limiter.allow("portal_dl:" + extract_client_ip(req))) {
+        [&ctx](const crow::request& req, const std::string& raw_token, const std::string& doc_id) {
+            if (!ctx.portal_limiter.allow("portal_dl:" + extract_client_ip(req))) {
                 return json_error(429, "Demasiadas descargas. Espera unos minutos.");
             }
             const std::string token = trim_copy(raw_token);
@@ -2837,7 +2828,7 @@ int main() {
 
             try {
                 const std::string token_hash = boveda::crypto::sha256_hex(token);
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
 
                 auto link_rows = tx.exec_params(
@@ -2885,7 +2876,7 @@ int main() {
                     return json_error(500, "Metadatos criptograficos incompletos para este documento");
                 }
 
-                const fs::path blob_path = vault_dir / tenant_id / (doc_id + ".enc");
+                const fs::path blob_path = ctx.cfg.vault_dir / tenant_id / (doc_id + ".enc");
                 std::ifstream in(blob_path, std::ios::binary | std::ios::ate);
                 if (!in) {
                     return json_error(500, "Blob cifrado ausente en disco");
@@ -2898,11 +2889,14 @@ int main() {
                 std::vector<unsigned char> ciphertext(static_cast<std::size_t>(size));
                 if (size > 0) {
                     in.read(reinterpret_cast<char*>(ciphertext.data()), size);
+                    if (!in) {
+                        return json_error(500, "Error leyendo el blob cifrado desde disco");
+                    }
                 }
 
                 const std::string aad = tenant_id + "|" + case_id;
                 const auto plaintext = boveda::crypto::envelope_decrypt(
-                    master_key, ciphertext, doc_nonce, doc_tag, wrapped_dek, dek_nonce, dek_tag, aad
+                    ctx.cfg.master_key, ciphertext, doc_nonce, doc_tag, wrapped_dek, dek_nonce, dek_tag, aad
                 );
 
                 const std::string actual_sha256 = boveda::crypto::sha256_hex(
@@ -2920,7 +2914,7 @@ int main() {
                 const std::vector<unsigned char>* delivery_bytes = &plaintext;
                 std::optional<std::vector<unsigned char>> stamped_pdf;
                 if (is_pdf_bytes(plaintext)) {
-                    stamped_pdf = apply_pdf_watermark(wm_cfg, plaintext, tenant_name, actor_label, doc_id, client_dni);
+                    stamped_pdf = apply_pdf_watermark(ctx.cfg.wm_cfg, plaintext, tenant_name, actor_label, doc_id, client_dni);
                     if (stamped_pdf.has_value()) {
                         delivery_bytes = &(*stamped_pdf);
                         watermarked = true;
@@ -2937,18 +2931,20 @@ int main() {
                 res.body.assign(reinterpret_cast<const char*>(delivery_bytes->data()), delivery_bytes->size());
                 return res;
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /portal/documents", ex, is_prod, "No se pudo descargar el documento");
+                return handle_exception(400, "GET /portal/documents", ex, ctx.cfg.is_prod, "No se pudo descargar el documento");
             }
         }
     );
+}
 
-    // =========================================================================
-    // DOCUMENTOS CIFRADOS (AES-256-GCM + MARCA DE AGUA PDF + ESCRITURA ATOMICA)
-    // =========================================================================
+// =========================================================================
+// RUTAS: DOCUMENTOS CIFRADOS (AES-256-GCM + MARCA DE AGUA PDF + ATOMIC WRITE)
+// =========================================================================
 
+static void register_document_routes(CrowApp& app, AppContext& ctx) {
     CROW_ROUTE(app, "/cases/<string>/documents").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -2957,7 +2953,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -3009,16 +3005,14 @@ int main() {
                 res["documents"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /cases/documents", ex, is_prod, "No se pudieron listar documentos");
+                return handle_exception(400, "GET /cases/documents", ex, ctx.cfg.is_prod, "No se pudieron listar documentos");
             }
         }
     );
 
     CROW_ROUTE(app, "/cases/<string>/documents").methods(crow::HTTPMethod::POST)(
-        [conn_str, master_key, vault_dir, jwt_secret, max_upload_bytes, is_prod](
-            const crow::request& req, const std::string& case_id
-        ) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3028,7 +3022,7 @@ int main() {
             if (req.body.empty()) {
                 return json_error(400, "El cuerpo del documento esta vacio");
             }
-            if (req.body.size() > max_upload_bytes) {
+            if (req.body.size() > ctx.cfg.max_upload_bytes) {
                 return json_error(413, "El documento supera el limite maximo permitido");
             }
 
@@ -3041,7 +3035,7 @@ int main() {
 
             fs::path tmp_path;
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
@@ -3052,7 +3046,7 @@ int main() {
 
                 const std::string sha256_plain = boveda::crypto::sha256_hex(req.body);
                 const std::string aad = tenant_id + "|" + case_id;
-                const auto sealed = boveda::crypto::envelope_encrypt(master_key, req.body, aad);
+                const auto sealed = boveda::crypto::envelope_encrypt(ctx.cfg.master_key, req.body, aad);
 
                 auto inserted = tx.exec_params1(
                     "INSERT INTO documents ("
@@ -3068,7 +3062,7 @@ int main() {
                 );
 
                 const std::string doc_id = inserted[0].as<std::string>();
-                const fs::path tenant_dir = vault_dir / tenant_id;
+                const fs::path tenant_dir = ctx.cfg.vault_dir / tenant_id;
                 const fs::path blob_path = tenant_dir / (doc_id + ".enc");
 
                 tmp_path = write_temp_blob(tenant_dir, doc_id, sealed.ciphertext.data(), sealed.ciphertext.size());
@@ -3093,14 +3087,14 @@ int main() {
                     std::error_code ec;
                     fs::remove(tmp_path, ec);
                 }
-                return handle_exception(400, "POST /cases/documents", ex, is_prod, "No se pudo subir el documento");
+                return handle_exception(400, "POST /cases/documents", ex, ctx.cfg.is_prod, "No se pudo subir el documento");
             }
         }
     );
 
     CROW_ROUTE(app, "/documents/<string>/visibility").methods(crow::HTTPMethod::PATCH)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& doc_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& doc_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3115,7 +3109,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -3149,16 +3143,14 @@ int main() {
                 res["client_visible"] = *vis_opt;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "PATCH /documents/visibility", ex, is_prod, "No se pudo actualizar visibilidad");
+                return handle_exception(400, "PATCH /documents/visibility", ex, ctx.cfg.is_prod, "No se pudo actualizar visibilidad");
             }
         }
     );
 
     CROW_ROUTE(app, "/documents/<string>").methods(crow::HTTPMethod::GET)(
-        [conn_str, master_key, vault_dir, jwt_secret, wm_cfg, is_prod](
-            const crow::request& req, const std::string& doc_id
-        ) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& doc_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3170,7 +3162,7 @@ int main() {
             const std::string& actor_id = claims->user_id;
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
@@ -3219,7 +3211,7 @@ int main() {
                     return json_error(500, "Metadatos criptograficos incompletos para este documento");
                 }
 
-                const fs::path blob_path = vault_dir / tenant_id / (doc_id + ".enc");
+                const fs::path blob_path = ctx.cfg.vault_dir / tenant_id / (doc_id + ".enc");
                 std::ifstream in(blob_path, std::ios::binary | std::ios::ate);
                 if (!in) {
                     return json_error(500, "Blob cifrado ausente en disco");
@@ -3232,11 +3224,14 @@ int main() {
                 std::vector<unsigned char> ciphertext(static_cast<std::size_t>(size));
                 if (size > 0) {
                     in.read(reinterpret_cast<char*>(ciphertext.data()), size);
+                    if (!in) {
+                        return json_error(500, "Error leyendo el blob cifrado desde disco");
+                    }
                 }
 
                 const std::string aad = tenant_id + "|" + case_id;
                 const auto plaintext = boveda::crypto::envelope_decrypt(
-                    master_key,
+                    ctx.cfg.master_key,
                     ciphertext,
                     doc_nonce,
                     doc_tag,
@@ -3261,7 +3256,7 @@ int main() {
                 std::optional<std::vector<unsigned char>> stamped_pdf;
 
                 if (is_pdf_bytes(plaintext)) {
-                    stamped_pdf = apply_pdf_watermark(wm_cfg, plaintext, tenant_name, actor_label, doc_id, actor_dni);
+                    stamped_pdf = apply_pdf_watermark(ctx.cfg.wm_cfg, plaintext, tenant_name, actor_label, doc_id, actor_dni);
                     if (stamped_pdf.has_value()) {
                         delivery_bytes = &(*stamped_pdf);
                         watermarked = true;
@@ -3278,16 +3273,14 @@ int main() {
                 res.body.assign(reinterpret_cast<const char*>(delivery_bytes->data()), delivery_bytes->size());
                 return res;
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /documents", ex, is_prod, "No se pudo descargar el documento");
+                return handle_exception(400, "GET /documents", ex, ctx.cfg.is_prod, "No se pudo descargar el documento");
             }
         }
     );
 
     CROW_ROUTE(app, "/documents/<string>").methods(crow::HTTPMethod::PUT)(
-        [conn_str, master_key, vault_dir, jwt_secret, max_upload_bytes, is_prod](
-            const crow::request& req, const std::string& doc_id
-        ) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& doc_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3297,7 +3290,7 @@ int main() {
             if (req.body.empty()) {
                 return json_error(400, "El cuerpo del documento esta vacio");
             }
-            if (req.body.size() > max_upload_bytes) {
+            if (req.body.size() > ctx.cfg.max_upload_bytes) {
                 return json_error(413, "El documento supera el limite maximo permitido");
             }
 
@@ -3306,7 +3299,7 @@ int main() {
 
             fs::path tmp_path;
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
@@ -3330,7 +3323,7 @@ int main() {
                     return json_error(403, "Solo podes editar archivos subidos por vos mismo o si sos propietario de la causa");
                 }
 
-                std::string raw_filename = req.get_header_value("X-Filename");
+                const std::string raw_filename = req.get_header_value("X-Filename");
                 const std::string filename = raw_filename.empty()
                     ? rows[0][2].as<std::string>()
                     : sanitize_stored_filename(raw_filename);
@@ -3340,7 +3333,7 @@ int main() {
 
                 const std::string sha256_plain = boveda::crypto::sha256_hex(req.body);
                 const std::string aad = tenant_id + "|" + case_id;
-                const auto sealed = boveda::crypto::envelope_encrypt(master_key, req.body, aad);
+                const auto sealed = boveda::crypto::envelope_encrypt(ctx.cfg.master_key, req.body, aad);
 
                 tx.exec_params(
                     "UPDATE documents SET "
@@ -3352,7 +3345,7 @@ int main() {
                     sealed.doc_nonce_hex, sealed.doc_tag_hex, doc_id
                 );
 
-                const fs::path tenant_dir = vault_dir / tenant_id;
+                const fs::path tenant_dir = ctx.cfg.vault_dir / tenant_id;
                 const fs::path blob_path = tenant_dir / (doc_id + ".enc");
                 tmp_path = write_temp_blob(tenant_dir, doc_id, sealed.ciphertext.data(), sealed.ciphertext.size());
 
@@ -3373,14 +3366,14 @@ int main() {
                     std::error_code ec;
                     fs::remove(tmp_path, ec);
                 }
-                return handle_exception(400, "PUT /documents", ex, is_prod, "No se pudo actualizar el documento");
+                return handle_exception(400, "PUT /documents", ex, ctx.cfg.is_prod, "No se pudo actualizar el documento");
             }
         }
     );
 
     CROW_ROUTE(app, "/documents/<string>").methods(crow::HTTPMethod::DELETE)(
-        [conn_str, vault_dir, jwt_secret, is_prod](const crow::request& req, const std::string& doc_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& doc_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3392,7 +3385,7 @@ int main() {
             const std::string& actor_id = claims->user_id;
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
@@ -3419,76 +3412,79 @@ int main() {
                 tx.commit();
 
                 std::error_code ec;
-                fs::remove(vault_dir / tenant_id / (doc_id + ".enc"), ec);
+                fs::remove(ctx.cfg.vault_dir / tenant_id / (doc_id + ".enc"), ec);
 
                 crow::json::wvalue res;
                 res["id"] = doc_id;
                 res["deleted"] = true;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "DELETE /documents", ex, is_prod, "No se pudo eliminar el documento");
+                return handle_exception(400, "DELETE /documents", ex, ctx.cfg.is_prod, "No se pudo eliminar el documento");
             }
         }
     );
-    // =========================================================================
-    // PLANTILLAS DE ESCRITOS CIFRADAS CON VARIABLES (ITEM 18)
-    // =========================================================================
+}
 
+// =========================================================================
+// RUTAS: PLANTILLAS DE ESCRITOS CIFRADAS CON VARIABLES (ITEM 18)
+// =========================================================================
+
+static void register_template_routes(CrowApp& app, AppContext& ctx) {
     CROW_ROUTE(app, "/templates").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto rows = tx.exec(
-                "SELECT t.id::text, t.title, COALESCE(t.category, 'General'), "
-                "       COALESCE(t.created_by::text, ''), COALESCE(u.email, ''), COALESCE(u.full_name, ''), "
-                "       t.created_at::text, t.updated_at::text, "
-                "       COALESCE(t.format, 'text'), COALESCE(t.original_filename, '') "
-                "FROM document_templates t "
-                "LEFT JOIN users u ON u.id = t.created_by "
-                "ORDER BY t.updated_at DESC"
-            );
-            tx.commit();
+                    "SELECT t.id::text, t.title, COALESCE(t.category, 'General'), "
+                    "       COALESCE(t.created_by::text, ''), COALESCE(u.email, ''), COALESCE(u.full_name, ''), "
+                    "       t.created_at::text, t.updated_at::text, "
+                    "       COALESCE(t.format, 'text'), COALESCE(t.original_filename, '') "
+                    "FROM document_templates t "
+                    "LEFT JOIN users u ON u.id = t.created_by "
+                    "ORDER BY t.updated_at DESC"
+                );
+                tx.commit();
 
-            std::vector<crow::json::wvalue> items;
-            items.reserve(rows.size());
-            for (const auto& r : rows) {
-                const std::string created_by = r[3].as<std::string>();
-                crow::json::wvalue item;
-                item["id"] = r[0].as<std::string>();
-                item["title"] = r[1].as<std::string>();
-                item["category"] = r[2].as<std::string>();
-                item["created_by"] = created_by;
-                item["created_by_email"] = r[4].as<std::string>();
-                item["created_by_name"] = r[5].as<std::string>();
-                item["created_at"] = r[6].as<std::string>();
-                item["updated_at"] = r[7].as<std::string>();
-                item["format"] = r[8].as<std::string>();
-                item["original_filename"] = r[9].as<std::string>();
-                item["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
-                items.push_back(std::move(item));
-            }
+                std::vector<crow::json::wvalue> items;
+                items.reserve(rows.size());
+                for (const auto& r : rows) {
+                    const std::string created_by = r[3].as<std::string>();
+                    crow::json::wvalue item;
+                    item["id"] = r[0].as<std::string>();
+                    item["title"] = r[1].as<std::string>();
+                    item["category"] = r[2].as<std::string>();
+                    item["created_by"] = created_by;
+                    item["created_by_email"] = r[4].as<std::string>();
+                    item["created_by_name"] = r[5].as<std::string>();
+                    item["created_at"] = r[6].as<std::string>();
+                    item["updated_at"] = r[7].as<std::string>();
+                    item["format"] = r[8].as<std::string>();
+                    item["original_filename"] = r[9].as<std::string>();
+                    item["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
+                    items.push_back(std::move(item));
+                }
 
                 crow::json::wvalue res;
                 res["count"] = static_cast<long long>(items.size());
                 res["templates"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "GET /templates", ex, is_prod, "No se pudieron listar las plantillas");
+                return handle_exception(500, "GET /templates", ex, ctx.cfg.is_prod, "No se pudieron listar las plantillas");
             }
         }
     );
 
     CROW_ROUTE(app, "/templates").methods(crow::HTTPMethod::POST)(
-        [conn_str, master_key, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3518,10 +3514,10 @@ int main() {
             try {
                 const std::string sha256_plain = boveda::crypto::sha256_hex(content);
                 const std::string aad = claims->tenant_id + "|template";
-                const auto sealed = boveda::crypto::envelope_encrypt(master_key, content, aad);
+                const auto sealed = boveda::crypto::envelope_encrypt(ctx.cfg.master_key, content, aad);
                 const std::string ct_hex = bytes_to_hex(sealed.ciphertext);
 
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -3554,14 +3550,14 @@ int main() {
                 res["created_at"] = inserted[1].as<std::string>();
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /templates", ex, is_prod, "No se pudo crear la plantilla");
+                return handle_exception(400, "POST /templates", ex, ctx.cfg.is_prod, "No se pudo crear la plantilla");
             }
         }
     );
 
     CROW_ROUTE(app, "/templates/docx").methods(crow::HTTPMethod::POST)(
-        [conn_str, master_key, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3599,10 +3595,10 @@ int main() {
             try {
                 const std::string sha256_plain = boveda::crypto::sha256_hex(req.body);
                 const std::string aad = claims->tenant_id + "|template";
-                const auto sealed = boveda::crypto::envelope_encrypt(master_key, req.body, aad);
+                const auto sealed = boveda::crypto::envelope_encrypt(ctx.cfg.master_key, req.body, aad);
                 const std::string ct_hex = bytes_to_hex(sealed.ciphertext);
 
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -3638,14 +3634,14 @@ int main() {
                 res["created_at"] = inserted[1].as<std::string>();
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /templates/docx", ex, is_prod, "No se pudo guardar la plantilla Word");
+                return handle_exception(400, "POST /templates/docx", ex, ctx.cfg.is_prod, "No se pudo guardar la plantilla Word");
             }
         }
     );
 
     CROW_ROUTE(app, "/templates/<string>").methods(crow::HTTPMethod::GET)(
-        [conn_str, master_key, jwt_secret, is_prod](const crow::request& req, const std::string& tpl_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& tpl_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3654,82 +3650,82 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto rows = tx.exec_params(
-                "SELECT title, COALESCE(category, 'General'), sha256_plaintext, "
-                "       wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag, ciphertext_hex, "
-                "       created_at::text, updated_at::text, COALESCE(created_by::text, ''), "
-                "       COALESCE(format, 'text'), COALESCE(original_filename, ''), "
-                "       COALESCE(detected_variables::text, '[]') "
-                "FROM document_templates WHERE id = $1::uuid",
-                tpl_id
-            );
-            tx.commit();
+                    "SELECT title, COALESCE(category, 'General'), sha256_plaintext, "
+                    "       wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag, ciphertext_hex, "
+                    "       created_at::text, updated_at::text, COALESCE(created_by::text, ''), "
+                    "       COALESCE(format, 'text'), COALESCE(original_filename, ''), "
+                    "       COALESCE(detected_variables::text, '[]') "
+                    "FROM document_templates WHERE id = $1::uuid",
+                    tpl_id
+                );
+                tx.commit();
 
-            if (rows.empty()) {
-                return json_error(404, "Plantilla no encontrada");
-            }
+                if (rows.empty()) {
+                    return json_error(404, "Plantilla no encontrada");
+                }
 
-            const auto& r = rows[0];
-            const std::string tpl_format = r[12].as<std::string>();
-            const std::string orig_filename = r[13].as<std::string>();
-            const std::string detected_vars_str = r[14].as<std::string>();
+                const auto& r = rows[0];
+                const std::string tpl_format = r[12].as<std::string>();
+                const std::string orig_filename = r[13].as<std::string>();
+                const std::string detected_vars_str = r[14].as<std::string>();
 
-            std::string content;
-            crow::json::wvalue::list vars_json;
+                std::string content;
+                crow::json::wvalue::list vars_json;
 
-            if (tpl_format == "docx") {
-                auto parsed_vars = crow::json::load(detected_vars_str);
-                if (parsed_vars && parsed_vars.t() == crow::json::type::List) {
-                    for (const auto& v : parsed_vars) {
-                        if (v.t() == crow::json::type::String) {
-                            vars_json.push_back(std::string(v.s()));
+                if (tpl_format == "docx") {
+                    auto parsed_vars = crow::json::load(detected_vars_str);
+                    if (parsed_vars && parsed_vars.t() == crow::json::type::List) {
+                        for (const auto& v : parsed_vars) {
+                            if (v.t() == crow::json::type::String) {
+                                vars_json.push_back(std::string(v.s()));
+                            }
                         }
                     }
+                } else {
+                    const auto ct = hex_to_bytes(r[8].as<std::string>());
+                    const std::string aad = claims->tenant_id + "|template";
+                    const auto plain_bytes = boveda::crypto::envelope_decrypt(
+                        ctx.cfg.master_key, ct,
+                        r[6].as<std::string>(), r[7].as<std::string>(),
+                        r[3].as<std::string>(), r[4].as<std::string>(), r[5].as<std::string>(),
+                        aad
+                    );
+                    content.assign(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
+                    if (boveda::crypto::sha256_hex(content) != r[2].as<std::string>()) {
+                        return json_error(500, "Fallo de integridad SHA-256 al descifrar plantilla");
+                    }
+                    for (const auto& v : extract_template_variables(content)) {
+                        vars_json.push_back(v);
+                    }
                 }
-            } else {
-                const auto ct = hex_to_bytes(r[8].as<std::string>());
-                const std::string aad = claims->tenant_id + "|template";
-                const auto plain_bytes = boveda::crypto::envelope_decrypt(
-                    master_key, ct,
-                    r[6].as<std::string>(), r[7].as<std::string>(),
-                    r[3].as<std::string>(), r[4].as<std::string>(), r[5].as<std::string>(),
-                    aad
-                );
-                content.assign(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
-                if (boveda::crypto::sha256_hex(content) != r[2].as<std::string>()) {
-                    return json_error(500, "Fallo de integridad SHA-256 al descifrar plantilla");
-                }
-                for (const auto& v : extract_template_variables(content)) {
-                    vars_json.push_back(v);
-                }
-            }
 
-            const std::string created_by = r[11].as<std::string>();
-            crow::json::wvalue res;
-            res["id"] = tpl_id;
-            res["title"] = r[0].as<std::string>();
-            res["category"] = r[1].as<std::string>();
-            res["format"] = tpl_format;
-            res["original_filename"] = orig_filename;
-            res["content"] = content;
-            res["variables"] = std::move(vars_json);
-            res["created_at"] = r[9].as<std::string>();
-            res["updated_at"] = r[10].as<std::string>();
-            res["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
-            return crow::response(200, res);
+                const std::string created_by = r[11].as<std::string>();
+                crow::json::wvalue res;
+                res["id"] = tpl_id;
+                res["title"] = r[0].as<std::string>();
+                res["category"] = r[1].as<std::string>();
+                res["format"] = tpl_format;
+                res["original_filename"] = orig_filename;
+                res["content"] = content;
+                res["variables"] = std::move(vars_json);
+                res["created_at"] = r[9].as<std::string>();
+                res["updated_at"] = r[10].as<std::string>();
+                res["can_edit"] = (claims->role == "admin" || created_by == claims->user_id);
+                return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /templates/<id>", ex, is_prod, "No se pudo leer la plantilla");
+                return handle_exception(400, "GET /templates/<id>", ex, ctx.cfg.is_prod, "No se pudo leer la plantilla");
             }
         }
     );
 
     CROW_ROUTE(app, "/templates/<string>").methods(crow::HTTPMethod::PUT)(
-        [conn_str, master_key, jwt_secret, is_prod](const crow::request& req, const std::string& tpl_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& tpl_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3754,7 +3750,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -3775,7 +3771,7 @@ int main() {
 
                 const std::string sha256_plain = boveda::crypto::sha256_hex(content);
                 const std::string aad = claims->tenant_id + "|template";
-                const auto sealed = boveda::crypto::envelope_encrypt(master_key, content, aad);
+                const auto sealed = boveda::crypto::envelope_encrypt(ctx.cfg.master_key, content, aad);
                 const std::string ct_hex = bytes_to_hex(sealed.ciphertext);
 
                 tx.exec_params(
@@ -3804,14 +3800,14 @@ int main() {
                 res["status"] = "ok";
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "PUT /templates/<id>", ex, is_prod, "No se pudo actualizar la plantilla");
+                return handle_exception(400, "PUT /templates/<id>", ex, ctx.cfg.is_prod, "No se pudo actualizar la plantilla");
             }
         }
     );
 
     CROW_ROUTE(app, "/templates/<string>").methods(crow::HTTPMethod::DELETE)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& tpl_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& tpl_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3820,7 +3816,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -3844,16 +3840,14 @@ int main() {
                 res["deleted"] = true;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "DELETE /templates/<id>", ex, is_prod, "No se pudo eliminar la plantilla");
+                return handle_exception(400, "DELETE /templates/<id>", ex, ctx.cfg.is_prod, "No se pudo eliminar la plantilla");
             }
         }
     );
 
     CROW_ROUTE(app, "/templates/<string>/render").methods(crow::HTTPMethod::POST)(
-        [conn_str, master_key, vault_dir, jwt_secret, max_upload_bytes, wm_cfg, is_prod](
-            const crow::request& req, const std::string& tpl_id
-        ) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& tpl_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -3879,37 +3873,36 @@ int main() {
             }
 
             fs::path tmp_path;
-            
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
                 auto tpl_rows = tx.exec_params(
-                "SELECT title, sha256_plaintext, wrapped_dek, dek_nonce, dek_tag, "
-                "       doc_nonce, doc_tag, ciphertext_hex, COALESCE(format, 'text') "
-                "FROM document_templates WHERE id = $1::uuid",
-                tpl_id
-            );
-            if (tpl_rows.empty()) {
-                return json_error(404, "Plantilla no encontrada");
-            }
+                    "SELECT title, sha256_plaintext, wrapped_dek, dek_nonce, dek_tag, "
+                    "       doc_nonce, doc_tag, ciphertext_hex, COALESCE(format, 'text') "
+                    "FROM document_templates WHERE id = $1::uuid",
+                    tpl_id
+                );
+                if (tpl_rows.empty()) {
+                    return json_error(404, "Plantilla no encontrada");
+                }
 
-            const auto& r = tpl_rows[0];
-            const std::string tpl_title = r[0].as<std::string>();
-            const std::string tpl_format = r[8].as<std::string>();
-            const auto ct = hex_to_bytes(r[7].as<std::string>());
-            const std::string aad = claims->tenant_id + "|template";
-            const auto plain_bytes = boveda::crypto::envelope_decrypt(
-                master_key, ct,
-                r[5].as<std::string>(), r[6].as<std::string>(),
-                r[2].as<std::string>(), r[3].as<std::string>(), r[4].as<std::string>(),
-                aad
-            );
-            const std::string content(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
-            if (boveda::crypto::sha256_hex(content) != r[1].as<std::string>()) {
-                return json_error(500, "Fallo de integridad SHA-256 al descifrar plantilla");
-            }
+                const auto& r = tpl_rows[0];
+                const std::string tpl_title = r[0].as<std::string>();
+                const std::string tpl_format = r[8].as<std::string>();
+                const auto ct = hex_to_bytes(r[7].as<std::string>());
+                const std::string aad = claims->tenant_id + "|template";
+                const auto plain_bytes = boveda::crypto::envelope_decrypt(
+                    ctx.cfg.master_key, ct,
+                    r[5].as<std::string>(), r[6].as<std::string>(),
+                    r[2].as<std::string>(), r[3].as<std::string>(), r[4].as<std::string>(),
+                    aad
+                );
+                const std::string content(reinterpret_cast<const char*>(plain_bytes.data()), plain_bytes.size());
+                if (boveda::crypto::sha256_hex(content) != r[1].as<std::string>()) {
+                    return json_error(500, "Fallo de integridad SHA-256 al descifrar plantilla");
+                }
 
                 std::unordered_map<std::string, std::string> vars;
                 vars["fecha"] = local_date_dmy();
@@ -3965,7 +3958,10 @@ int main() {
                         const std::string k = to_lower_copy(trim_copy(kv.key()));
                         if (k.empty()) continue;
                         if (kv.t() == crow::json::type::String) {
-                            vars[k] = std::string(kv.s());
+                            const std::string val = std::string(kv.s());
+                            if (!trim_copy(val).empty()) {
+                                vars[k] = val;
+                            }
                         } else if (kv.t() == crow::json::type::Number) {
                             try {
                                 vars[k] = std::to_string(kv.i());
@@ -3978,159 +3974,162 @@ int main() {
                     }
                 }
 
-            std::vector<std::string> unresolved;
-            std::string rendered;
-            const bool is_docx = (tpl_format == "docx");
-            const bool want_pdf = is_docx && (output_format == "pdf");
+                std::vector<std::string> unresolved;
+                std::string rendered;
+                const bool is_docx = (tpl_format == "docx");
+                const bool want_pdf = is_docx && (output_format == "pdf");
 
-            if (is_docx) {
-                const auto docx_res = run_docx_template_helper("render", content, vars);
-                if (!docx_res.ok) {
-                    return json_error(400, docx_res.error);
-                }
-                rendered = docx_res.rendered_bytes;
-                unresolved = docx_res.unresolved;
-
-                if (want_pdf) {
-                    const auto pdf_opt = convert_docx_to_pdf(rendered);
-                    if (!pdf_opt.has_value()) {
-                        return json_error(500, "No se pudo convertir el documento Word a PDF");
+                if (is_docx) {
+                    const auto docx_res = run_docx_template_helper("render", content, vars);
+                    if (!docx_res.ok) {
+                        return json_error(400, docx_res.error);
                     }
-                    rendered.assign(reinterpret_cast<const char*>(pdf_opt->data()), pdf_opt->size());
-                }
-            } else {
-                rendered = render_template_text(content, vars, unresolved);
-            }
+                    rendered = docx_res.rendered_bytes;
+                    unresolved = docx_res.unresolved;
 
-            if (rendered.size() > max_upload_bytes) {
-                return json_error(413, "El escrito generado supera el limite maximo permitido");
-            }
-
-            const std::string default_ext = want_pdf ? ".pdf" : (is_docx ? ".docx" : ".txt");
-            const std::string raw_fname = json_opt_string(body, "filename").value_or(tpl_title + default_ext);
-            std::string filename = sanitize_stored_filename(raw_fname);
-            if (want_pdf) {
-                if (filename.size() >= 5 && to_lower_copy(filename.substr(filename.size() - 5)) == ".docx") {
-                    filename = filename.substr(0, filename.size() - 5) + ".pdf";
-                } else if (filename.size() < 4 || to_lower_copy(filename.substr(filename.size() - 4)) != ".pdf") {
-                    filename += ".pdf";
-                }
-            } else if (is_docx && (filename.size() < 5 || to_lower_copy(filename.substr(filename.size() - 5)) != ".docx")) {
-                filename += ".docx";
-            }
-
-            std::string saved_doc_id;
-            fs::path final_blob_path;
-            if (save_to_case) {
-                if (!can_write_case(case_access)) {
-                    return json_error(403, "No tenes permiso de escritura para guardar escritos en este expediente");
-                }
-                const std::string doc_sha256 = boveda::crypto::sha256_hex(rendered);
-                const std::string doc_aad = claims->tenant_id + "|" + case_id;
-                const auto doc_sealed = boveda::crypto::envelope_encrypt(master_key, rendered, doc_aad);
-                const std::string doc_mime = want_pdf
-                    ? "application/pdf"
-                    : (is_docx
-                        ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                        : "text/plain; charset=utf-8");
-
-                auto ins = tx.exec_params1(
-                    "INSERT INTO documents ("
-                    "  tenant_id, case_id, uploaded_by, filename, mime_type, size_bytes, sha256_plaintext, "
-                    "  wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag"
-                    ") VALUES ("
-                    "  $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12"
-                    ") RETURNING id::text",
-                    claims->tenant_id, case_id, claims->user_id, filename, doc_mime,
-                    static_cast<long long>(rendered.size()), doc_sha256,
-                    doc_sealed.wrapped_dek_hex, doc_sealed.dek_nonce_hex, doc_sealed.dek_tag_hex,
-                    doc_sealed.doc_nonce_hex, doc_sealed.doc_tag_hex
-                );
-                saved_doc_id = ins[0].as<std::string>();
-                const fs::path tenant_dir = vault_dir / claims->tenant_id;
-                final_blob_path = tenant_dir / (saved_doc_id + ".enc");
-                tmp_path = write_temp_blob(tenant_dir, saved_doc_id, doc_sealed.ciphertext.data(), doc_sealed.ciphertext.size());
-                append_audit_event(tx, claims->tenant_id, claims->user_id, "document.uploaded", "document", saved_doc_id);
-            }
-
-            append_audit_event(tx, claims->tenant_id, claims->user_id, "template.rendered", "template", tpl_id);
-            tx.commit();
-
-            if (!tmp_path.empty()) {
-                fs::rename(tmp_path, final_blob_path);
-                tmp_path.clear();
-            }
-
-            if (is_docx) {
-                bool watermarked = false;
-                if (want_pdf) {
-                    const std::vector<unsigned char> pdf_vec(rendered.begin(), rendered.end());
-                    const std::string actor_label = u_name.empty() ? u_email : u_name;
-                    const std::string ref_id = saved_doc_id.empty() ? tpl_id : saved_doc_id;
-                    auto stamped = apply_pdf_watermark(wm_cfg, pdf_vec, tenant_name, actor_label, ref_id, u_dni);
-                    if (stamped.has_value()) {
-                        rendered.assign(reinterpret_cast<const char*>(stamped->data()), stamped->size());
-                        watermarked = true;
+                    if (want_pdf) {
+                        const auto pdf_opt = convert_docx_to_pdf(rendered);
+                        if (!pdf_opt.has_value()) {
+                            return json_error(500, "No se pudo convertir el documento Word a PDF");
+                        }
+                        rendered.assign(reinterpret_cast<const char*>(pdf_opt->data()), pdf_opt->size());
                     }
+                } else {
+                    rendered = render_template_text(content, vars, unresolved);
                 }
 
-                crow::response resp(200);
-                resp.body = std::move(rendered);
-                resp.set_header("Content-Type", want_pdf
-                    ? "application/pdf"
-                    : "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
-                resp.set_header("Content-Disposition", "attachment; filename=\"" + filename + "\"");
-                resp.set_header("X-Template-Format", want_pdf ? "pdf" : "docx");
-                resp.set_header("X-Document-Watermarked", watermarked ? "true" : "false");
+                if (rendered.size() > ctx.cfg.max_upload_bytes) {
+                    return json_error(413, "El escrito generado supera el limite maximo permitido");
+                }
+
+                const std::string default_ext = want_pdf ? ".pdf" : (is_docx ? ".docx" : ".txt");
+                const std::string raw_fname = json_opt_string(body, "filename").value_or(tpl_title + default_ext);
+                std::string filename = sanitize_stored_filename(raw_fname);
+                if (want_pdf) {
+                    if (filename.size() >= 5 && to_lower_copy(filename.substr(filename.size() - 5)) == ".docx") {
+                        filename = filename.substr(0, filename.size() - 5) + ".pdf";
+                    } else if (filename.size() < 4 || to_lower_copy(filename.substr(filename.size() - 4)) != ".pdf") {
+                        filename += ".pdf";
+                    }
+                } else if (is_docx && (filename.size() < 5 || to_lower_copy(filename.substr(filename.size() - 5)) != ".docx")) {
+                    filename += ".docx";
+                }
+
+                std::string saved_doc_id;
+                fs::path final_blob_path;
+                if (save_to_case) {
+                    if (!can_write_case(case_access)) {
+                        return json_error(403, "No tenes permiso de escritura para guardar escritos en este expediente");
+                    }
+                    const std::string doc_sha256 = boveda::crypto::sha256_hex(rendered);
+                    const std::string doc_aad = claims->tenant_id + "|" + case_id;
+                    const auto doc_sealed = boveda::crypto::envelope_encrypt(ctx.cfg.master_key, rendered, doc_aad);
+                    const std::string doc_mime = want_pdf
+                        ? "application/pdf"
+                        : (is_docx
+                            ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                            : "text/plain; charset=utf-8");
+
+                    auto ins = tx.exec_params1(
+                        "INSERT INTO documents ("
+                        "  tenant_id, case_id, uploaded_by, filename, mime_type, size_bytes, sha256_plaintext, "
+                        "  wrapped_dek, dek_nonce, dek_tag, doc_nonce, doc_tag"
+                        ") VALUES ("
+                        "  $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12"
+                        ") RETURNING id::text",
+                        claims->tenant_id, case_id, claims->user_id, filename, doc_mime,
+                        static_cast<long long>(rendered.size()), doc_sha256,
+                        doc_sealed.wrapped_dek_hex, doc_sealed.dek_nonce_hex, doc_sealed.dek_tag_hex,
+                        doc_sealed.doc_nonce_hex, doc_sealed.doc_tag_hex
+                    );
+                    saved_doc_id = ins[0].as<std::string>();
+                    const fs::path tenant_dir = ctx.cfg.vault_dir / claims->tenant_id;
+                    final_blob_path = tenant_dir / (saved_doc_id + ".enc");
+                    tmp_path = write_temp_blob(tenant_dir, saved_doc_id, doc_sealed.ciphertext.data(), doc_sealed.ciphertext.size());
+                    append_audit_event(tx, claims->tenant_id, claims->user_id, "document.uploaded", "document", saved_doc_id);
+                }
+
+                append_audit_event(tx, claims->tenant_id, claims->user_id, "template.rendered", "template", tpl_id);
+                tx.commit();
+
+                if (!tmp_path.empty()) {
+                    fs::rename(tmp_path, final_blob_path);
+                    tmp_path.clear();
+                }
+
+                if (is_docx) {
+                    bool watermarked = false;
+                    if (want_pdf) {
+                        const std::vector<unsigned char> pdf_vec(rendered.begin(), rendered.end());
+                        const std::string actor_label = u_name.empty() ? u_email : u_name;
+                        const std::string ref_id = saved_doc_id.empty() ? tpl_id : saved_doc_id;
+                        auto stamped = apply_pdf_watermark(ctx.cfg.wm_cfg, pdf_vec, tenant_name, actor_label, ref_id, u_dni);
+                        if (stamped.has_value()) {
+                            rendered.assign(reinterpret_cast<const char*>(stamped->data()), stamped->size());
+                            watermarked = true;
+                        }
+                    }
+
+                    crow::response resp(200);
+                    resp.body = std::move(rendered);
+                    resp.set_header("Content-Type", want_pdf
+                        ? "application/pdf"
+                        : "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+                    resp.set_header("Content-Disposition", "attachment; filename=\"" + sanitize_filename_header(filename) + "\"");
+                    resp.set_header("X-Template-Format", want_pdf ? "pdf" : "docx");
+                    resp.set_header("X-Document-Watermarked", watermarked ? "true" : "false");
+                    if (!saved_doc_id.empty()) {
+                        resp.set_header("X-Saved-Document-Id", saved_doc_id);
+                    }
+                    if (!unresolved.empty()) {
+                        std::string joined;
+                        for (std::size_t i = 0; i < unresolved.size(); ++i) {
+                            if (i > 0) joined += ",";
+                            joined += unresolved[i];
+                        }
+                        resp.set_header("X-Unresolved-Variables", joined);
+                    }
+                    resp.set_header(
+                        "Access-Control-Expose-Headers",
+                        "Content-Disposition, X-Template-Format, X-Document-Watermarked, X-Saved-Document-Id, X-Unresolved-Variables"
+                    );
+                    resp.set_header("Cache-Control", "no-store");
+                    return resp;
+                }
+
+                crow::json::wvalue::list unres_json;
+                for (const auto& u : unresolved) unres_json.push_back(u);
+
+                crow::json::wvalue res;
+                res["template_id"] = tpl_id;
+                res["title"] = tpl_title;
+                res["format"] = "text";
+                res["rendered_text"] = rendered;
+                res["unresolved_variables"] = std::move(unres_json);
                 if (!saved_doc_id.empty()) {
-                    resp.set_header("X-Saved-Document-Id", saved_doc_id);
+                    res["saved_document_id"] = saved_doc_id;
                 }
-                if (!unresolved.empty()) {
-                    std::string joined;
-                    for (size_t i = 0; i < unresolved.size(); ++i) {
-                        if (i > 0) joined += ",";
-                        joined += unresolved[i];
-                    }
-                    resp.set_header("X-Unresolved-Variables", joined);
-                }
-                resp.set_header(
-                    "Access-Control-Expose-Headers",
-                    "Content-Disposition, X-Template-Format, X-Document-Watermarked, X-Saved-Document-Id, X-Unresolved-Variables"
-                );
-                resp.set_header("Cache-Control", "no-store");
-                return resp;
-            }
-            
-            crow::json::wvalue::list unres_json;
-            for (const auto& u : unresolved) unres_json.push_back(u);
-
-            crow::json::wvalue res;
-            res["template_id"] = tpl_id;
-            res["title"] = tpl_title;
-            res["format"] = "text";
-            res["rendered_text"] = rendered;
-            res["unresolved_variables"] = std::move(unres_json);
-            if (!saved_doc_id.empty()) {
-                res["saved_document_id"] = saved_doc_id;
-            }
-            return crow::response(200, res);
+                return crow::response(200, res);
             } catch (const std::exception& ex) {
                 if (!tmp_path.empty()) {
                     std::error_code ec;
                     fs::remove(tmp_path, ec);
                 }
-                return handle_exception(400, "POST /templates/render", ex, is_prod, "No se pudo generar el escrito desde la plantilla");
+                return handle_exception(400, "POST /templates/render", ex, ctx.cfg.is_prod, "No se pudo generar el escrito desde la plantilla");
             }
         }
     );
+}
 
-    // =========================================================================
-    // AUDITORIA SHA-256
-    // =========================================================================
+// === FIN TANDA 3 (pegar Tanda 4 justo debajo de esta linea) ===
+// =========================================================================
+// RUTAS: AUDITORIA SHA-256
+// =========================================================================
 
+static void register_audit_routes(CrowApp& app, AppContext& ctx) {
     CROW_ROUTE(app, "/audit/verify").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -4140,7 +4139,7 @@ int main() {
             const std::string& tenant_id = claims->tenant_id;
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", tenant_id);
 
@@ -4202,14 +4201,14 @@ int main() {
                 res["head_hash"] = checked > 0 ? expected_prev : std::string(64, '0');
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /audit/verify", ex, is_prod, "No se pudo verificar la cadena de auditoria");
+                return handle_exception(400, "GET /audit/verify", ex, ctx.cfg.is_prod, "No se pudo verificar la cadena de auditoria");
             }
         }
     );
 
     CROW_ROUTE(app, "/audit/logs").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -4243,7 +4242,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -4353,18 +4352,20 @@ int main() {
                 res["logs"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /audit/logs", ex, is_prod, "No se pudo consultar el historial de auditoria");
+                return handle_exception(400, "GET /audit/logs", ex, ctx.cfg.is_prod, "No se pudo consultar el historial de auditoria");
             }
         }
     );
+}
 
-    // =========================================================================
-    // PLAZOS PROCESALES (FILTRADOS POR ETHICAL WALL)
-    // =========================================================================
+// =========================================================================
+// RUTAS: PLAZOS PROCESALES (FILTRADOS POR ETHICAL WALL)
+// =========================================================================
 
+static void register_deadline_routes(CrowApp& app, AppContext& ctx) {
     CROW_ROUTE(app, "/cases/<string>/deadlines").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& case_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& case_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -4386,7 +4387,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -4414,20 +4415,20 @@ int main() {
                 res["status"] = "pending";
                 return crow::response(201, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "POST /cases/deadlines", ex, is_prod, "No se pudo agendar el plazo");
+                return handle_exception(400, "POST /cases/deadlines", ex, ctx.cfg.is_prod, "No se pudo agendar el plazo");
             }
         }
     );
 
     CROW_ROUTE(app, "/deadlines").methods(crow::HTTPMethod::GET)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -4462,14 +4463,14 @@ int main() {
                 res["deadlines"] = std::move(items);
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "GET /deadlines", ex, is_prod, "No se pudieron consultar los plazos");
+                return handle_exception(400, "GET /deadlines", ex, ctx.cfg.is_prod, "No se pudieron consultar los plazos");
             }
         }
     );
 
     CROW_ROUTE(app, "/deadlines/<string>/complete").methods(crow::HTTPMethod::PATCH)(
-        [conn_str, jwt_secret, is_prod](const crow::request& req, const std::string& deadline_id) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req, const std::string& deadline_id) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -4478,7 +4479,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -4508,14 +4509,14 @@ int main() {
                 res["status"] = "completed";
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(400, "PATCH /deadlines/complete", ex, is_prod, "No se pudo completar el plazo");
+                return handle_exception(400, "PATCH /deadlines/complete", ex, ctx.cfg.is_prod, "No se pudo completar el plazo");
             }
         }
     );
 
     CROW_ROUTE(app, "/deadlines/dispatch-alerts").methods(crow::HTTPMethod::POST)(
-        [conn_str, jwt_secret, smtp_cfg, is_prod](const crow::request& req) {
-            const auto claims = require_auth(req, jwt_secret);
+        [&ctx](const crow::request& req) {
+            const auto claims = require_auth(req, ctx.cfg.jwt_secret);
             if (!claims) {
                 return json_error(401, "Token Bearer ausente, invalido o expirado");
             }
@@ -4532,7 +4533,7 @@ int main() {
             }
 
             try {
-                pqxx::connection conn(conn_str);
+                pqxx::connection conn(ctx.cfg.conn_str);
                 pqxx::work tx(conn);
                 tx.exec_params("SELECT set_config('app.current_tenant_id', $1, true)", claims->tenant_id);
 
@@ -4553,8 +4554,8 @@ int main() {
                 long long sent_count = 0;
                 for (const auto& r : rows) {
                     if (dispatch_single_deadline_alert(
-                            conn_str,
-                            smtp_cfg,
+                            ctx.cfg.conn_str,
+                            ctx.cfg.smtp_cfg,
                             claims->tenant_id,
                             claims->user_id,
                             r[0].as<std::string>(),
@@ -4571,18 +4572,102 @@ int main() {
                 res["alerts_sent"] = sent_count;
                 return crow::response(200, res);
             } catch (const std::exception& ex) {
-                return handle_exception(500, "POST /deadlines/dispatch-alerts", ex, is_prod, "No se pudieron despachar las alertas");
+                return handle_exception(500, "POST /deadlines/dispatch-alerts", ex, ctx.cfg.is_prod, "No se pudieron despachar las alertas");
             }
         }
     );
+}
 
-    std::cout << "Lacre backend escuchando en http://0.0.0.0:" << port << "\n";
-    app.port(static_cast<std::uint16_t>(port)).multithreaded().run();
+// =========================================================================
+// ENTRYPOINT
+// =========================================================================
 
-    stop_worker.store(true);
-    worker_cv.notify_all();
-    if (alert_worker.joinable()) {
-        alert_worker.join();
+int main() {
+    std::optional<AppConfig> cfg_opt;
+    try {
+        cfg_opt = load_config();
+    } catch (const std::exception& ex) {
+        std::cerr << "[FATAL] Error cargando configuracion de entorno: " << ex.what() << "\n";
+        return 1;
     }
+    if (!cfg_opt) {
+        return 1;
+    }
+
+    AppContext ctx(std::move(*cfg_opt));
+
+    CrowApp app;
+    auto& cors = app.get_middleware<crow::CORSHandler>();
+    cors.global()
+        .origin(ctx.cfg.cors_origin)
+        .headers("Authorization", "Content-Type", "X-Filename")
+        .methods(
+            crow::HTTPMethod::GET,
+            crow::HTTPMethod::POST,
+            crow::HTTPMethod::PUT,
+            crow::HTTPMethod::PATCH,
+            crow::HTTPMethod::DELETE,
+            crow::HTTPMethod::OPTIONS
+        );
+
+    register_health_and_auth_routes(app, ctx);
+    register_account_and_team_routes(app, ctx);
+    register_case_routes(app, ctx);
+    register_portal_routes(app, ctx);
+    register_document_routes(app, ctx);
+    register_template_routes(app, ctx);
+    register_audit_routes(app, ctx);
+    register_deadline_routes(app, ctx);
+
+    std::atomic<bool> stop_worker{false};
+    std::mutex worker_mtx;
+    std::condition_variable worker_cv;
+
+    std::thread alert_worker([&]() {
+        std::cout << "[WORKER] Vigilante de plazos iniciado (cada " << ctx.cfg.worker_interval_sec
+                  << "s, ventana " << ctx.cfg.worker_window_hours << "h)\n";
+        while (!stop_worker.load()) {
+            try {
+                const long long sent = run_alert_worker_cycle(
+                    ctx.cfg.conn_str, ctx.cfg.smtp_cfg, ctx.cfg.worker_window_hours
+                );
+                if (sent > 0) {
+                    std::cout << "[WORKER] Despachadas " << sent << " alerta(s) automaticas.\n";
+                }
+            } catch (const std::exception& ex) {
+                std::cerr << "[WORKER][ERROR] Ciclo fallido: " << ex.what() << "\n";
+            }
+
+            std::unique_lock<std::mutex> lock(worker_mtx);
+            worker_cv.wait_for(
+                lock,
+                std::chrono::seconds(ctx.cfg.worker_interval_sec),
+                [&]() { return stop_worker.load(); }
+            );
+        }
+        std::cout << "[WORKER] Vigilante de plazos detenido limpiamente.\n";
+    });
+
+    struct WorkerGuard {
+        std::atomic<bool>& stop;
+        std::condition_variable& cv;
+        std::thread& worker;
+        ~WorkerGuard() {
+            stop.store(true);
+            cv.notify_all();
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } worker_guard{stop_worker, worker_cv, alert_worker};
+
+    try {
+        std::cout << "Lacre backend escuchando en http://0.0.0.0:" << ctx.cfg.port << "\n";
+        app.port(static_cast<std::uint16_t>(ctx.cfg.port)).multithreaded().run();
+    } catch (const std::exception& ex) {
+        std::cerr << "[FATAL] Error ejecutando servidor HTTP: " << ex.what() << "\n";
+        return 1;
+    }
+
     return 0;
 }

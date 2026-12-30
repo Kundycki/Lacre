@@ -1,0 +1,1 @@
+// TODO: mover register_audit_routes desde main.cpp (/audit/verify y /audit/logs).

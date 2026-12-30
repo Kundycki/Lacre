@@ -1,0 +1,1 @@
+// TODO: mover register_template_routes desde main.cpp (/templates, /templates/docx y /render).

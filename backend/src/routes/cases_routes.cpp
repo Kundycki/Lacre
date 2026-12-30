@@ -1,0 +1,1 @@
+// TODO: mover register_case_routes desde main.cpp (/cases, permisos, directorio admin y break-glass).

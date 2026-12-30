@@ -1,0 +1,1 @@
+// TODO: mover register_health_and_auth_routes desde main.cpp (/health, /auth/register, /auth/login, /auth/accept-invite).
