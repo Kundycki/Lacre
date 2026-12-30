@@ -29,6 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     python3-fitz \
+    libreoffice-writer-nogui \
+    fonts-liberation \
+    fonts-dejavu-core \
     && pip3 install --no-cache-dir --break-system-packages docxtpl \
     && rm -rf /var/lib/apt/lists/*
 

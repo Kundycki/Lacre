@@ -719,6 +719,103 @@ static DocxHelperResult run_docx_template_helper(
     }
 }
 
+struct ScopedTempDir {
+    fs::path dir;
+    ScopedTempDir() {
+        char tmpl[] = "/tmp/lacre_lo_XXXXXX";
+        char* created = ::mkdtemp(tmpl);
+        if (!created) throw std::runtime_error("No se pudo crear directorio temporal para PDF");
+        dir = created;
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        if (!dir.empty()) fs::remove_all(dir, ec);
+    }
+};
+
+static std::optional<std::vector<unsigned char>> convert_docx_to_pdf(const std::string& docx_bytes) {
+    try {
+        ScopedTempDir tmp;
+        const fs::path in_docx = tmp.dir / "input.docx";
+        const fs::path out_pdf = tmp.dir / "input.pdf";
+        const fs::path profile_dir = tmp.dir / "profile";
+        fs::create_directories(profile_dir);
+
+        {
+            std::ofstream out(in_docx, std::ios::binary | std::ios::trunc);
+            if (!out) return std::nullopt;
+            out.write(docx_bytes.data(), static_cast<std::streamsize>(docx_bytes.size()));
+            if (!out) return std::nullopt;
+        }
+
+        std::string arg_bin = "soffice";
+        std::string arg_headless = "--headless";
+        std::string arg_nologo = "--nologo";
+        std::string arg_nofirst = "--nofirststartwizard";
+        std::string arg_norestore = "--norestore";
+        std::string arg_env = "-env:UserInstallation=file://" + profile_dir.string();
+        std::string arg_conv = "--convert-to";
+        std::string arg_fmt = "pdf";
+        std::string arg_outdir_flag = "--outdir";
+        std::string arg_outdir = tmp.dir.string();
+        std::string arg_in = in_docx.string();
+
+        char* argv[] = {
+            arg_bin.data(), arg_headless.data(), arg_nologo.data(),
+            arg_nofirst.data(), arg_norestore.data(), arg_env.data(),
+            arg_conv.data(), arg_fmt.data(), arg_outdir_flag.data(),
+            arg_outdir.data(), arg_in.data(), nullptr
+        };
+
+        pid_t pid = 0;
+        const int rc = ::posix_spawnp(&pid, arg_bin.c_str(), nullptr, nullptr, argv, environ);
+        if (rc != 0) {
+            std::cerr << "[DOCX2PDF][WARN] posix_spawnp(soffice) fallo (" << rc << ")\n";
+            return std::nullopt;
+        }
+
+        int status = 0;
+        bool finished = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+        while (true) {
+            const pid_t wp = ::waitpid(pid, &status, WNOHANG);
+            if (wp == pid) {
+                finished = true;
+                break;
+            }
+            if (wp < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                ::kill(pid, SIGKILL);
+                ::waitpid(pid, &status, 0);
+                std::cerr << "[DOCX2PDF][WARN] Timeout convirtiendo .docx a PDF\n";
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        if (!finished || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || !fs::exists(out_pdf)) {
+            return std::nullopt;
+        }
+
+        std::ifstream in(out_pdf, std::ios::binary | std::ios::ate);
+        if (!in) return std::nullopt;
+        const auto sz = in.tellg();
+        if (sz <= 5) return std::nullopt;
+        in.seekg(0, std::ios::beg);
+        std::vector<unsigned char> pdf_bytes(static_cast<size_t>(sz));
+        in.read(reinterpret_cast<char*>(pdf_bytes.data()), sz);
+        if (!in || !is_pdf_bytes(pdf_bytes)) return std::nullopt;
+
+        return pdf_bytes;
+    } catch (const std::exception& ex) {
+        std::cerr << "[DOCX2PDF][WARN] Excepcion convirtiendo .docx a PDF: " << ex.what() << "\n";
+        return std::nullopt;
+    }
+}
+
 // =========================================================================
 // AUTENTICACION, AUDITORIA Y WORKER DE PLAZOS
 // =========================================================================
@@ -3753,7 +3850,7 @@ int main() {
     );
 
     CROW_ROUTE(app, "/templates/<string>/render").methods(crow::HTTPMethod::POST)(
-        [conn_str, master_key, vault_dir, jwt_secret, max_upload_bytes, is_prod](
+        [conn_str, master_key, vault_dir, jwt_secret, max_upload_bytes, wm_cfg, is_prod](
             const crow::request& req, const std::string& tpl_id
         ) {
             const auto claims = require_auth(req, jwt_secret);
@@ -3774,7 +3871,15 @@ int main() {
                 return json_error(400, "Para guardar el escrito en la boveda debes indicar case_id");
             }
 
+            const std::string output_format = to_lower_copy(
+                trim_copy(json_opt_string(body, "output_format").value_or("docx"))
+            );
+            if (output_format != "docx" && output_format != "pdf") {
+                return json_error(400, "output_format invalido (usa docx o pdf)");
+            }
+
             fs::path tmp_path;
+            
             try {
                 pqxx::connection conn(conn_str);
                 pqxx::work tx(conn);
@@ -3822,7 +3927,8 @@ int main() {
                 vars["abogado"] = u_name.empty() ? u_email : u_name;
                 vars["abogado_email"] = u_email;
                 if (!u_dni.empty()) vars["abogado_dni"] = u_dni;
-                vars["estudio"] = user_row[3].as<std::string>();
+                const std::string tenant_name = user_row[3].as<std::string>();
+                vars["estudio"] = tenant_name;
 
                 std::string case_access;
                 if (!case_id.empty()) {
@@ -3875,6 +3981,7 @@ int main() {
             std::vector<std::string> unresolved;
             std::string rendered;
             const bool is_docx = (tpl_format == "docx");
+            const bool want_pdf = is_docx && (output_format == "pdf");
 
             if (is_docx) {
                 const auto docx_res = run_docx_template_helper("render", content, vars);
@@ -3883,6 +3990,14 @@ int main() {
                 }
                 rendered = docx_res.rendered_bytes;
                 unresolved = docx_res.unresolved;
+
+                if (want_pdf) {
+                    const auto pdf_opt = convert_docx_to_pdf(rendered);
+                    if (!pdf_opt.has_value()) {
+                        return json_error(500, "No se pudo convertir el documento Word a PDF");
+                    }
+                    rendered.assign(reinterpret_cast<const char*>(pdf_opt->data()), pdf_opt->size());
+                }
             } else {
                 rendered = render_template_text(content, vars, unresolved);
             }
@@ -3891,10 +4006,16 @@ int main() {
                 return json_error(413, "El escrito generado supera el limite maximo permitido");
             }
 
-            const std::string default_ext = is_docx ? ".docx" : ".txt";
+            const std::string default_ext = want_pdf ? ".pdf" : (is_docx ? ".docx" : ".txt");
             const std::string raw_fname = json_opt_string(body, "filename").value_or(tpl_title + default_ext);
             std::string filename = sanitize_stored_filename(raw_fname);
-            if (is_docx && (filename.size() < 5 || to_lower_copy(filename.substr(filename.size() - 5)) != ".docx")) {
+            if (want_pdf) {
+                if (filename.size() >= 5 && to_lower_copy(filename.substr(filename.size() - 5)) == ".docx") {
+                    filename = filename.substr(0, filename.size() - 5) + ".pdf";
+                } else if (filename.size() < 4 || to_lower_copy(filename.substr(filename.size() - 4)) != ".pdf") {
+                    filename += ".pdf";
+                }
+            } else if (is_docx && (filename.size() < 5 || to_lower_copy(filename.substr(filename.size() - 5)) != ".docx")) {
                 filename += ".docx";
             }
 
@@ -3907,9 +4028,11 @@ int main() {
                 const std::string doc_sha256 = boveda::crypto::sha256_hex(rendered);
                 const std::string doc_aad = claims->tenant_id + "|" + case_id;
                 const auto doc_sealed = boveda::crypto::envelope_encrypt(master_key, rendered, doc_aad);
-                const std::string doc_mime = is_docx
-                    ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                    : "text/plain; charset=utf-8";
+                const std::string doc_mime = want_pdf
+                    ? "application/pdf"
+                    : (is_docx
+                        ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        : "text/plain; charset=utf-8");
 
                 auto ins = tx.exec_params1(
                     "INSERT INTO documents ("
@@ -3939,11 +4062,26 @@ int main() {
             }
 
             if (is_docx) {
+                bool watermarked = false;
+                if (want_pdf) {
+                    const std::vector<unsigned char> pdf_vec(rendered.begin(), rendered.end());
+                    const std::string actor_label = u_name.empty() ? u_email : u_name;
+                    const std::string ref_id = saved_doc_id.empty() ? tpl_id : saved_doc_id;
+                    auto stamped = apply_pdf_watermark(wm_cfg, pdf_vec, tenant_name, actor_label, ref_id, u_dni);
+                    if (stamped.has_value()) {
+                        rendered.assign(reinterpret_cast<const char*>(stamped->data()), stamped->size());
+                        watermarked = true;
+                    }
+                }
+
                 crow::response resp(200);
                 resp.body = std::move(rendered);
-                resp.set_header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+                resp.set_header("Content-Type", want_pdf
+                    ? "application/pdf"
+                    : "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
                 resp.set_header("Content-Disposition", "attachment; filename=\"" + filename + "\"");
-                resp.set_header("X-Template-Format", "docx");
+                resp.set_header("X-Template-Format", want_pdf ? "pdf" : "docx");
+                resp.set_header("X-Document-Watermarked", watermarked ? "true" : "false");
                 if (!saved_doc_id.empty()) {
                     resp.set_header("X-Saved-Document-Id", saved_doc_id);
                 }
@@ -3955,11 +4093,14 @@ int main() {
                     }
                     resp.set_header("X-Unresolved-Variables", joined);
                 }
-                resp.set_header("Access-Control-Expose-Headers", "Content-Disposition, X-Template-Format, X-Saved-Document-Id, X-Unresolved-Variables");
+                resp.set_header(
+                    "Access-Control-Expose-Headers",
+                    "Content-Disposition, X-Template-Format, X-Document-Watermarked, X-Saved-Document-Id, X-Unresolved-Variables"
+                );
                 resp.set_header("Cache-Control", "no-store");
                 return resp;
             }
-
+            
             crow::json::wvalue::list unres_json;
             for (const auto& u : unresolved) unres_json.push_back(u);
 

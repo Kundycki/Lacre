@@ -31,6 +31,26 @@ function extractDownloadFilename(contentDisposition, fallback) {
   return match && match[1] ? match[1] : fallback;
 }
 
+const PROFILE_AUTO_VARS = new Set([
+  "fecha",
+  "fecha_utc",
+  "abogado",
+  "abogado_email",
+  "abogado_dni",
+  "estudio",
+]);
+
+const CASE_AUTO_VARS = new Set([
+  "caratula",
+  "expediente",
+  "cliente",
+  "dni",
+  "cliente_dni",
+  "cuit",
+  "cliente_cuit",
+  "cliente_email",
+]);
+
 function getTemplateVarMeta(rawKey) {
   const key = String(rawKey || "").toLowerCase().trim();
   const known = TEMPLATE_AUTO_VARS.find((v) => v.key === key);
@@ -672,6 +692,7 @@ function LacreWorkspace() {
   const [renderCaseId, setRenderCaseId] = useState("");
   const [renderVars, setRenderVars] = useState({});
   const [renderSaveToCase, setRenderSaveToCase] = useState(false);
+  const [renderOutputFormat, setRenderOutputFormat] = useState("docx");
   const [renderFilename, setRenderFilename] = useState("");
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderOutput, setRenderOutput] = useState(null);
@@ -1877,6 +1898,22 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
       }
     }
 
+    const missingLabels = (selectedTemplate.variables || [])
+      .filter((v) => {
+        if (cleanedVars[v]) return false;
+        if (PROFILE_AUTO_VARS.has(v)) return false;
+        if (CASE_AUTO_VARS.has(v) && renderCaseId) return false;
+        return true;
+      })
+      .map((v) => getTemplateVarMeta(v).label);
+
+    if (missingLabels.length > 0) {
+      const proceed = window.confirm(
+        `Quedan campos sin completar (${missingLabels.join(", ")}).\n\nSi continuás, aparecerán como {{ variable }} en el escrito generado. ¿Querés generarlo igual?`
+      );
+      if (!proceed) return;
+    }
+
     setRenderBusy(true);
     try {
       const payload = {
@@ -1884,6 +1921,9 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
         variables: cleanedVars,
         save_to_case: renderSaveToCase,
       };
+      if (selectedTemplate.format === "docx") {
+        payload.output_format = renderOutputFormat;
+      }
       if (renderSaveToCase && renderFilename.trim()) {
         payload.filename = renderFilename.trim();
       }
@@ -1894,18 +1934,24 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
         body: JSON.stringify(payload),
       });
 
-      const isDocxResp =
-        res.headers.get("X-Template-Format") === "docx" ||
-        (res.headers.get("Content-Type") || "").includes("wordprocessingml");
+const tplFmtHeader = res.headers.get("X-Template-Format") || "";
+      const contentType = res.headers.get("Content-Type") || "";
+      const isBinaryResp =
+        tplFmtHeader === "docx" ||
+        tplFmtHeader === "pdf" ||
+        contentType.includes("wordprocessingml") ||
+        contentType.includes("application/pdf");
 
       if (!res.ok) {
         const errData = await parseJsonSafe(res);
         throw new Error(errData.error || "No se pudo generar el escrito");
       }
 
-      if (isDocxResp) {
+      if (isBinaryResp) {
+        const isPdf = tplFmtHeader === "pdf" || contentType.includes("application/pdf");
+        const ext = isPdf ? ".pdf" : ".docx";
         const blob = await res.blob();
-        const fallbackName = `${(renderFilename.trim() || selectedTemplate.title || "escrito").replace(/\.docx$/i, "")}.docx`;
+        const fallbackName = `${(renderFilename.trim() || selectedTemplate.title || "escrito").replace(/\.(docx|pdf)$/i, "")}${ext}`;
         const filename = extractDownloadFilename(res.headers.get("Content-Disposition"), fallbackName);
 
         const url = URL.createObjectURL(blob);
@@ -1918,26 +1964,34 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
         URL.revokeObjectURL(url);
 
         const savedDocId = res.headers.get("X-Saved-Document-Id") || "";
+        const watermarked = res.headers.get("X-Document-Watermarked") === "true";
         const unresolvedRaw = res.headers.get("X-Unresolved-Variables") || "";
         const unresolvedVars = unresolvedRaw
           ? unresolvedRaw.split(",").map((s) => s.trim()).filter(Boolean)
           : [];
 
         setRenderOutput({
-          format: "docx",
+          format: isPdf ? "pdf" : "docx",
           title: selectedTemplate.title,
           filename,
+          watermarked,
           saved_document_id: savedDocId || undefined,
           unresolved_variables: unresolvedVars,
         });
 
+        const labelDoc = isPdf
+          ? watermarked
+            ? "PDF con marca de agua"
+            : "Documento PDF"
+          : "Documento Word (.docx)";
+
         if (savedDocId) {
-          setSuccessMsg("Documento Word generado, descargado y guardado cifrado en el expediente.");
+          setSuccessMsg(`${labelDoc} generado, descargado y guardado cifrado en el expediente.`);
           if (selectedCase?.id === renderCaseId) {
             await loadDocuments(renderCaseId);
           }
         } else {
-          setSuccessMsg("Documento Word (.docx) generado y descargado.");
+          setSuccessMsg(`${labelDoc} generado y descargado.`);
         }
       } else {
         const data = await parseJsonSafe(res);
@@ -3607,23 +3661,30 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                         )}
                       </div>
 
-                      {selectedTemplate.format === "docx" ? (
-                        <div className="rounded-xl border border-[#C8D4C2] bg-[#EEF2EB]/60 px-4 py-3 text-xs text-[#3E5236]">
-                          Plantilla Word nativa (
-                          <strong className="font-semibold">
-                            {selectedTemplate.original_filename || "documento.docx"}
-                          </strong>
-                          ) · {selectedTemplate.variables?.length || 0} variables detectadas.
+                      {selectedTemplate.format === "docx" && (
+                        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] px-4 py-3 text-sm">
+                          <span className="font-medium text-[#1C1E1C]">Formato de salida:</span>
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="radio"
+                              name="renderOutputFormat"
+                              value="docx"
+                              checked={renderOutputFormat === "docx"}
+                              onChange={() => setRenderOutputFormat("docx")}
+                            />
+                            <span>Word (.docx)</span>
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="radio"
+                              name="renderOutputFormat"
+                              value="pdf"
+                              checked={renderOutputFormat === "pdf"}
+                              onChange={() => setRenderOutputFormat("pdf")}
+                            />
+                            <span>PDF con marca de agua (.pdf)</span>
+                          </label>
                         </div>
-                      ) : (
-                        <details className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-3.5">
-                          <summary className="text-sm font-medium text-[#3B403A] cursor-pointer">
-                            Ver texto base de la plantilla ({selectedTemplate.variables?.length || 0} variables)
-                          </summary>
-                          <pre className="mt-3 whitespace-pre-wrap break-words font-code text-xs text-[#2F332E] max-h-60 overflow-y-auto">
-                            {selectedTemplate.content}
-                          </pre>
-                        </details>
                       )}
 
                       <form onSubmit={handleRenderTemplate} className="space-y-4">
@@ -3655,8 +3716,9 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                               {selectedTemplate.variables.map((v) => {
                                 const meta = getTemplateVarMeta(v);
                                 const val = renderVars[v] || "";
-                                const placeholder = meta.desc
-                                  ? `Automático: ${meta.desc}`
+                                const placeholder =
+                                  !renderCaseId && CASE_AUTO_VARS.has(v)
+                                  ? `Automático: ${meta.autoHint}`
                                   : `Ingresar ${meta.label.toLowerCase()}`;
 
                                 return (
@@ -3760,7 +3822,7 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                           <h4 className="font-editorial text-2xl font-medium text-[#1C1E1C]">
                             Escrito generado
                           </h4>
-                          {renderOutput.format !== "docx" && (
+                          {renderOutput.format !== "docx" && renderOutput.format !== "pdf" && (
                             <div className="flex flex-wrap gap-2">
                               <button
                                 type="button"
@@ -3791,9 +3853,15 @@ const otherMembers = teamMembers.filter((m) => !m.is_self);
                           </div>
                         )}
 
-                        {renderOutput.format === "docx" ? (
+                        {renderOutput.format === "docx" || renderOutput.format === "pdf" ? (
                           <div className="rounded-xl border border-[#C8D4C2] bg-[#EEF2EB]/60 p-4 text-sm text-[#3E5236]">
-                            Se descargó <strong className="font-semibold">{renderOutput.filename}</strong> conservando el formato original del estudio.
+                            Se descargó{" "}
+                            <strong className="font-semibold">{renderOutput.filename}</strong>
+                            {renderOutput.format === "pdf"
+                              ? renderOutput.watermarked
+                                ? " en PDF con marca de agua aplicada."
+                                : " en formato PDF."
+                              : " conservando el formato original del estudio."}
                           </div>
                         ) : (
                           <div className="rounded-xl border border-[#E4E1D8] bg-[#FCFBF9] p-5 sm:p-6 whitespace-pre-wrap break-words text-[15px] leading-relaxed text-[#1C1E1C] max-h-[28rem] overflow-y-auto">
