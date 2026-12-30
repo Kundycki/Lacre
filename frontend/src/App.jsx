@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import CustodyPdfButton from './components/CustodyPdfButton';
+import ExportZipButton from './components/ExportZipButton';
+import BusinessDaysCalculator from './components/BusinessDaysCalculator';
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8080";
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -2879,6 +2882,20 @@ const tplFmtHeader = res.headers.get("X-Template-Format") || "";
                                   : selectedCase.owner_email}
                               </strong>
                             </p>
+                            <div className="mt-3 flex flex-wrap items-center gap-2">
+                              <CustodyPdfButton
+                                token={token}
+                                caseId={selectedCase.id}
+                                caseTitle={selectedCase.title}
+                                onNotify={setSuccessMsg}
+                              />
+                              <ExportZipButton
+                                token={token}
+                                caseId={selectedCase.id}
+                                caseTitle={selectedCase.title}
+                                onNotify={setSuccessMsg}
+                              />
+                            </div>
                           </div>
 
                           {selectedCase.access_level === "owner" && selectedCase.status === "open" && (
@@ -3909,7 +3926,14 @@ const tplFmtHeader = res.headers.get("X-Template-Format") || "";
                 )}
               </div>
             </div>
-
+            <BusinessDaysCalculator
+              token={token}
+              isAdmin={role === "admin"}
+              onApplyDate={(iso) => {
+                setDlDueAt(iso.slice(0, 16));
+                setShowNewDeadlineFormMobile(true);
+              }}
+            />
             <form
               onSubmit={handleCreateDeadline}
               className={`${

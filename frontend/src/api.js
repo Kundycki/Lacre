@@ -130,6 +130,95 @@ export const api = {
     error.status = res.status;
     throw error;
   },
+  
+  downloadCustodyPdf: async (token, caseId, caseTitle = 'expediente') => {
+    const res = await fetch(`${API_URL}/cases/${caseId}/custody-pdf`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Error HTTP ${res.status}`);
+    }
+    const sha256 = res.headers.get('X-Custody-SHA256') || '';
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/i);
+    const filename = match ? match[1] : `constancia_custodia_${caseTitle}.pdf`;
+
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { filename, sha256 };
+  },
+
+  downloadCaseZip: async (token, caseId, caseTitle = 'expediente') => {
+    const res = await fetch(`${API_URL}/cases/${caseId}/export-zip`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Error HTTP ${res.status}`);
+    }
+    const sha256 = res.headers.get('X-Export-SHA256') || '';
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/i);
+    const filename = match ? match[1] : `expediente_${caseTitle}.zip`;
+
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { filename, sha256 };
+  },
+
+  getHolidays: (token, { from = '', to = '' } = {}) => {
+    const params = new URLSearchParams();
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    const qs = params.toString();
+    return request(`/holidays${qs ? `?${qs}` : ''}`, { token });
+  },
+
+  createHoliday: (token, { date, end_date, name, scope = 'custom' }) =>
+    request('/holidays', {
+      method: 'POST',
+      token,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        date,
+        ...(end_date ? { end_date } : {}),
+        name,
+        scope,
+      }),
+    }),
+
+  deleteHoliday: (token, holidayId) =>
+    request(`/holidays/${holidayId}`, {
+      method: 'DELETE',
+      token,
+    }),
+
+  calculateBusinessDays: (token, { start_date, business_days, due_time = '12:00' }) =>
+    request('/deadlines/calculate', {
+      method: 'POST',
+      token,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        start_date,
+        business_days: Number(business_days),
+        due_time,
+      }),
+    }),
 };
 
 export async function requestAllowedDomains(token) {
